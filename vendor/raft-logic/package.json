@@ -1,0 +1,64 @@
+{
+  "name": "@distributed-cordis/raft-logic",
+  "version": "0.3.15",
+  "description": "Node.js wrapper around a WASM build of tikv/raft-rs (via wasm-bindgen).",
+  "license": "MIT OR Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "ssh://git@codeberg.org/psvensson/raft-logic.git"
+  },
+  "keywords": [
+    "raft",
+    "consensus",
+    "etcd",
+    "tikv",
+    "wasm",
+    "webassembly",
+    "node"
+  ],
+  "type": "module",
+  "main": "./index.mjs",
+  "module": "./index.mjs",
+  "types": "./index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./index.d.ts",
+      "import": "./index.mjs",
+      "default": "./index.mjs"
+    },
+    "./loader.mjs": {
+      "types": "./loader.d.ts",
+      "import": "./loader.mjs",
+      "default": "./loader.mjs"
+    },
+    "./*": "./*"
+  },
+  "files": [
+    "*.mjs",
+    "*.d.ts",
+    "wasm/*",
+    "README.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=22.14"
+  },
+  "scripts": {
+    "build:wasm": "npm exec --yes --package=wasm-pack -- wasm-pack build native/raft-wasm --release --target nodejs --out-name raft_wasm --out-dir ../../wasm",
+    "prepack": "node scripts/verify-wasm-artifacts.mjs",
+    "example:single": "node examples/single-node.mjs",
+    "example:single-threaded": "node examples/single-node-threaded.mjs",
+    "example:three": "node examples/three-node.mjs",
+    "example:three-sqlite": "node examples/three-node-sqlite.mjs",
+    "example:three-sqlite-restart": "node examples/three-node-sqlite-restart.mjs",
+    "test": "node --test",
+    "test:types": "tsc --project tsconfig.types.json"
+  },
+  "devDependencies": {
+    "typescript": "^5.9.2"
+  },
+  "directories": {
+    "example": "examples"
+  },
+  "author": "psvensson@gmail.com"
+}

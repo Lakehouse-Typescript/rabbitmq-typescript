@@ -1,0 +1,65 @@
+{
+  "name": "rabbitmq-typescript",
+  "version": "0.1.0",
+  "description": "A TypeScript message broker targeting RabbitMQ compatibility.",
+  "type": "module",
+  "engines": {
+    "node": ">=22.15.0"
+  },
+  "files": [
+    "dist/",
+    "spec/",
+    "docs/",
+    "vendor/raft-logic/",
+    "README.md",
+    "LICENSE"
+  ],
+  "exports": {
+    "./errors": {
+      "types": "./dist/error-catalog.d.ts",
+      "default": "./dist/error-catalog.js"
+    },
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./protocol/amqp091": {
+      "types": "./dist/protocol/amqp091/index.d.ts",
+      "import": "./dist/protocol/amqp091/index.js"
+    },
+    "./protocol/amqp10": {
+      "types": "./dist/protocol/amqp10/index.d.ts",
+      "import": "./dist/protocol/amqp10/index.js"
+    },
+    "./protocol/mqtt": {
+      "types": "./dist/protocol/mqtt/index.d.ts",
+      "import": "./dist/protocol/mqtt/index.js"
+    },
+    "./protocol/stream": {
+      "types": "./dist/protocol/stream/index.d.ts",
+      "import": "./dist/protocol/stream/index.js"
+    }
+  },
+  "scripts": {
+    "lint": "npm run lint:errors",
+    "lint:errors": "node scripts/check-error-contracts.mjs",
+    "generate:amqp091": "node scripts/generate-amqp091.mjs",
+    "build": "npm run generate:amqp091 && tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "npm run build && node --test",
+    "prepack": "npm run build"
+  },
+  "devDependencies": {
+    "@babel/parser": ">=7.29.21",
+    "@types/node": "^22.20.8",
+    "@types/ws": "^8.18.2",
+    "amqplib": "^2.4.4",
+    "fast-xml-parser": "^5.12.1",
+    "typescript": "^5.9.3"
+  },
+  "license": "Apache-2.0",
+  "dependencies": {
+    "@distributed-cordis/raft-logic": "file:vendor/raft-logic",
+    "ws": "^8.23.4"
+  }
+}
