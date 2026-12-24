@@ -44,7 +44,7 @@
     "lint": "npm run lint:errors",
     "lint:errors": "node scripts/check-error-contracts.mjs",
     "generate:amqp091": "node scripts/generate-amqp091.mjs",
-    "build": "npm run generate:amqp091 && tsc -p tsconfig.json",
+    "build": "node vendor/raft-logic/scripts/verify-wasm-artifacts.mjs && npm run generate:amqp091 && tsc -p tsconfig.json",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "test": "npm run build && node --test",
     "prepack": "npm run build"

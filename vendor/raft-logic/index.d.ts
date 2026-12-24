@@ -119,6 +119,7 @@ export class RaftNode {
   stop(options?: StopOptions): Promise<void>;
   status(): Promise<RaftStatus | null>;
   propose(data: ProposalData): Promise<void>;
+  proposeMany(items: readonly ProposalData[]): Promise<(Error | undefined)[]>;
   addNode(id: NodeId, options?: AbortableOptions): Promise<MembershipResult>;
   removeNode(id: NodeId, options?: AbortableOptions): Promise<MembershipResult>;
   addLearnerNode(id: NodeId, options?: AbortableOptions): Promise<MembershipResult>;
@@ -144,6 +145,7 @@ export class RaftNode {
   manualTick(): Promise<void>;
   advanceTicks(count?: number): Promise<void>;
   step(message: unknown): Promise<void>;
+  stepMany(messages: readonly unknown[]): Promise<(Error | undefined)[]>;
   campaign(): Promise<void>;
   sendHeartbeat(): Promise<void>;
 }

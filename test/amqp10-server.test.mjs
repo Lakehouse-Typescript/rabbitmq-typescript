@@ -273,6 +273,19 @@ async function attachLink(socket, reader, {
   return { frame, performative: decodeAmqp10Performative(frame.payload) };
 }
 
+/** Attaches a link the broker refuses: an attach without a terminus, then a closing detach. */
+async function attachRefusedLink(socket, reader, options) {
+  const { performative: attach } = await attachLink(socket, reader, options);
+  assert.equal(attach.name, "attach");
+  assert.equal(attach.fields[0]?.value, options.name);
+  assert.equal(attach.fields[1]?.value, options.handle);
+  assert.equal(attach.fields[2]?.value, !options.role);
+  assert.equal(attach.fields[5]?.type, "null");
+  assert.equal(attach.fields[6]?.type, "null");
+  const frame = await reader.readFrame();
+  return { frame, performative: decodeAmqp10Performative(frame.payload) };
+}
+
 function amqp10Message(body, { contentType, subject } = {}) {
   const sections = [];
   if (contentType !== undefined || subject !== undefined) {
@@ -331,6 +344,9 @@ test("shares the AMQP listener and negotiates AMQP 1.0 SASL PLAIN and connection
     assert.equal(open.fields[2]?.type, "uint");
     assert.equal(open.fields[3]?.type, "ushort");
     assert.ok(open.fields[7]?.value.some((capability) => capability.value === "LINK_PAIR_V1_0"));
+    const properties = new Map(open.fields[9]?.value.map(([key, value]) => [key.value, value.value]));
+    assert.equal(properties.get("version"), "4.4.2");
+    assert.equal(properties.get("node"), "rabbit@localhost");
     assert.equal(server.getBroker("/").hasQueue("amqp10-handshake-check"), false);
 
     const { frame: beginFrame, performative: begin } = await beginSession(socket, reader);
@@ -361,6 +377,92 @@ test("shares the AMQP listener and negotiates AMQP 1.0 SASL PLAIN and connection
   });
 });
 
+test("runs AMQP 1.0 sessions on channel 0 next to connection frames", async () => {
+  await withServer(async ({ server, socket, reader }) => {
+    await server.broker.declareQueue("channel-zero", {
+      durable: true,
+      exclusive: false,
+      autoDelete: false,
+      arguments: [],
+    });
+    await startSasl(socket, reader);
+    await openConnection(socket, reader);
+    const { frame, performative } = await beginSession(socket, reader, 0);
+    assert.equal(frame.channel, 0);
+    assert.equal(performative.name, "begin");
+    assert.deepEqual(performative.fields[0], { type: "ushort", value: 0 });
+    const { performative: attach } = await attachLink(socket, reader, {
+      channel: 0,
+      name: "channel-zero-sender",
+      handle: 0,
+      role: false,
+      target: terminus(0x29, "/queues/channel-zero"),
+    });
+    assert.equal(attach.name, "attach");
+    assert.equal(decodeAmqp10Performative((await reader.readFrame()).payload).name, "flow");
+    socket.write(encodeAmqp10Frame({
+      type: AMQP10_FRAME_TYPE_AMQP,
+      channel: 0,
+      payload: encodeAmqp10Performative("close", []),
+    }));
+    assert.equal(decodeAmqp10Performative((await reader.readFrame()).payload).name, "close");
+    await once(socket, "close");
+  });
+});
+
+test("keeps an AMQP 1.0 session usable after refusing one of its links", async () => {
+  await withServer(async ({ server, socket, reader }) => {
+    await server.broker.declareQueue("after-refusal", {
+      durable: true,
+      exclusive: false,
+      autoDelete: false,
+      arguments: [],
+    });
+    await startSasl(socket, reader);
+    await openConnection(socket, reader);
+    await beginSession(socket, reader);
+    const { performative: refusal } = await attachRefusedLink(socket, reader, {
+      name: "missing-queue",
+      handle: 0,
+      role: true,
+      source: terminus(0x28, "/queues/does-not-exist"),
+    });
+    assert.equal(refusal.name, "detach");
+    assert.equal(refusal.fields[2]?.value.value[0]?.value, "amqp:not-found");
+    // The peer still grants credit and confirms the detach. Neither is answered.
+    socket.write(encodeAmqp10Frame({
+      type: AMQP10_FRAME_TYPE_AMQP,
+      channel: 1,
+      payload: encodeAmqp10Performative("flow", [
+        { type: "uint", value: 0 },
+        { type: "uint", value: 32 },
+        { type: "uint", value: 0 },
+        { type: "uint", value: 32 },
+        { type: "uint", value: 0 },
+        { type: "uint", value: 0 },
+        { type: "uint", value: 10 },
+      ]),
+    }));
+    socket.write(encodeAmqp10Frame({
+      type: AMQP10_FRAME_TYPE_AMQP,
+      channel: 1,
+      payload: encodeAmqp10Performative("detach", [
+        { type: "uint", value: 0 },
+        { type: "boolean", value: true },
+      ]),
+    }));
+    const { performative: attach } = await attachLink(socket, reader, {
+      name: "existing-queue",
+      handle: 0,
+      role: false,
+      target: terminus(0x29, "/queues/after-refusal"),
+    });
+    assert.equal(attach.name, "attach");
+    assert.equal(attach.fields[0]?.value, "existing-queue");
+    assert.notEqual(attach.fields[6]?.type, "null");
+  });
+});
+
 test("advertises sole-connection support and refuses a live duplicate container ID", async () => {
   await withServer(async ({ socket, reader, connectClient }) => {
     await startSasl(socket, reader);
@@ -373,10 +475,10 @@ test("advertises sole-connection support and refuses a live duplicate container 
       { type: "symbol", value: "LINK_PAIR_V1_0" },
       { type: "symbol", value: "sole-connection-for-container" },
     ]);
-    assert.deepEqual(firstOpen.fields[9]?.value, [[
+    assert.deepEqual(firstOpen.fields[9]?.value.at(-1), [
       { type: "symbol", value: "sole-connection-detection-policy" },
       { type: "uint", value: 1 },
-    ]]);
+    ]);
 
     const second = await connectClient();
     await startSasl(second.socket, second.reader);
@@ -385,10 +487,10 @@ test("advertises sole-connection support and refuses a live duplicate container 
       soleConnection: true,
     });
     assert.equal(refusedOpen.name, "open");
-    assert.deepEqual(refusedOpen.fields[9]?.value, [[
+    assert.deepEqual(refusedOpen.fields[9]?.value.at(-1), [
       { type: "symbol", value: "amqp:connection-establishment-failed" },
       { type: "boolean", value: true },
-    ]]);
+    ]);
     const close = decodeAmqp10Performative((await second.reader.readFrame()).payload);
     assert.equal(close.name, "close");
     const errorFields = close.fields[0]?.value.value;
@@ -871,7 +973,7 @@ test("requires paired properties for AMQP 1.0 management links", async () => {
     await startSasl(socket, reader);
     await openConnection(socket, reader);
     await beginSession(socket, reader);
-    const { performative } = await attachLink(socket, reader, {
+    const { performative } = await attachRefusedLink(socket, reader, {
       name: "unpaired-management",
       handle: 3,
       role: false,
@@ -888,7 +990,7 @@ test("keeps AMQP 1.0 address v1 disabled by default", async () => {
     await startSasl(socket, reader);
     await openConnection(socket, reader);
     await beginSession(socket, reader);
-    const { performative } = await attachLink(socket, reader, {
+    const { performative } = await attachRefusedLink(socket, reader, {
       name: "legacy-address-publisher",
       handle: 3,
       role: false,
@@ -1109,7 +1211,7 @@ test("returns not-implemented for dynamic AMQP 1.0 termini without a supported q
     await openConnection(socket, reader);
     await beginSession(socket, reader);
 
-    const { performative } = await attachLink(socket, reader, {
+    const { performative } = await attachRefusedLink(socket, reader, {
       name: "unsupported dynamic source",
       handle: 5,
       role: true,

@@ -58,6 +58,7 @@ import type {
   RabbitMqAuthenticationRequest,
 } from "./authentication.js";
 import type { RabbitMqAuthenticationStore } from "./auth-store.js";
+import { rabbitMqServerProperties } from "./server-properties.js";
 import type { RabbitMqRuntimeParameterStore } from "./runtime-parameter-store.js";
 import {
   BrokerOperationError,
@@ -70,6 +71,7 @@ import {
   type BrokerConsumer,
   type BrokerMessage,
   type BrokerTraceContext,
+  type BrokerPublishResult,
 } from "./state.js";
 import type { RabbitMqStreamOffsetSpec } from "./stream-queue.js";
 import {
@@ -81,6 +83,7 @@ import {
   parseRabbitMqAmqp10SqlFilter,
   type RabbitMqAmqp10SqlFilter,
 } from "./amqp10-sql-filter.js";
+import { OrderedReplies } from "./ordered-replies.js";
 import {
   compileRabbitMqPermissions,
   compileRabbitMqTopicPermissions,
@@ -126,6 +129,7 @@ export interface ConnectionSettings {
   readonly maxMessageSize: number;
   readonly authenticationStore: RabbitMqAuthenticationStore;
   readonly runtimeParameterStore: RabbitMqRuntimeParameterStore;
+  readonly nodeName: string;
   readonly authenticationProvider?: RabbitMqAuthenticationProvider;
   readonly externalAuthentication?: RabbitMqExternalAuthenticationOptions;
   readonly anonymousLogin: { readonly username: string; readonly secret: string } | false;
@@ -263,6 +267,8 @@ interface Amqp10SessionState {
   incomingWindow: number;
   readonly outgoingWindow: number;
   readonly links: Map<number, Amqp10LinkState>;
+  /** Handles the broker closed and whose closing detach from the peer is still due. */
+  readonly closingHandles: Set<number>;
   readonly managementLinkPairs: Map<string, Amqp10ManagementLinkPair>;
   channelLimitAcquired: boolean;
 }
@@ -478,6 +484,12 @@ export class AmqpConnection {
   private writeTail: Promise<void> = Promise.resolve();
   private finished = false;
   private cleanupPromise: Promise<void> | undefined;
+  /** Publisher confirms and AMQP 1.0 outcomes that wait for their message to be on disk. */
+  private readonly publishReplies = new OrderedReplies((error) => {
+    if (this.socket.destroyed) return;
+    this.settings.onError(error instanceof Error ? error : new Error(String(error)));
+    this.socket.destroy();
+  });
   private protocol: "amqp091" | "amqp10" | undefined;
   private amqp10FrameMax: number;
   private amqp10ChannelMax = 0xffff;
@@ -861,8 +873,9 @@ export class AmqpConnection {
       "version-major": 0,
       "version-minor": 9,
       "server-properties": [
-        ["product", { type: "longstr", value: "rabbitmq-typescript" }],
-        ["version", { type: "longstr", value: "0.1.0" }],
+        ...this.serverProperties().map(([name, value]) => (
+          [name, { type: "longstr" as const, value }] as const
+        )),
         ["capabilities", {
           type: "table",
           value: [
@@ -1329,10 +1342,13 @@ export class AmqpConnection {
             { type: "null" },
             {
               type: "map",
-              value: [[
-                { type: "symbol", value: "amqp:connection-establishment-failed" },
-                { type: "boolean", value: true },
-              ]],
+              value: [
+                ...this.amqp10ServerProperties(),
+                [
+                  { type: "symbol", value: "amqp:connection-establishment-failed" },
+                  { type: "boolean", value: true },
+                ],
+              ],
             },
           ]),
         });
@@ -1381,10 +1397,13 @@ export class AmqpConnection {
         { type: "null" },
         {
           type: "map",
-          value: [[
-            { type: "symbol", value: "sole-connection-detection-policy" },
-            { type: "uint", value: 1 },
-          ]],
+          value: [
+            ...this.amqp10ServerProperties(),
+            [
+              { type: "symbol", value: "sole-connection-detection-policy" },
+              { type: "uint", value: 1 },
+            ],
+          ],
         },
       );
     } else {
@@ -1396,6 +1415,8 @@ export class AmqpConnection {
           elementType: "symbol",
           value: [{ type: "symbol", value: "LINK_PAIR_V1_0" }],
         },
+        { type: "null" },
+        { type: "map", value: this.amqp10ServerProperties() },
       );
     }
     await this.sendAmqp10Frame({
@@ -1406,6 +1427,20 @@ export class AmqpConnection {
     this.lastReceivedAt = Date.now();
     this.startAmqp10IdleTimeout(clientIdleTimeoutMs);
     this.scheduleCredentialExpiry(this.authenticatedUser);
+  }
+
+  private serverProperties(): readonly (readonly [string, string])[] {
+    return rabbitMqServerProperties({
+      nodeName: this.settings.nodeName,
+      clusterName: this.settings.runtimeParameterStore.clusterName(this.settings.nodeName),
+    });
+  }
+
+  private amqp10ServerProperties(): (readonly [Amqp10Value, Amqp10Value])[] {
+    return this.serverProperties().map(([name, value]) => [
+      { type: "symbol", value: name },
+      { type: "string", value },
+    ]);
   }
 
   private async handleAmqp10Frame(frame: Amqp10Frame): Promise<void> {
@@ -1419,20 +1454,22 @@ export class AmqpConnection {
     }
     if (frame.payload.byteLength === 0) return;
     const performative = decodeAmqp10Performative(frame.payload);
-    if (frame.channel === 0) {
-      if (performative.name === "close") {
-        await this.sendAmqp10Frame({
-          type: AMQP10_FRAME_TYPE_AMQP,
-          channel: 0,
-          payload: encodeAmqp10Performative("close", []),
-        });
-        this.finished = true;
-        await this.endSocket();
-        return;
-      }
+    if (performative.name === "close") {
+      await this.publishReplies.drain();
+      await this.sendAmqp10Frame({
+        type: AMQP10_FRAME_TYPE_AMQP,
+        channel: 0,
+        payload: encodeAmqp10Performative("close", []),
+      });
+      this.finished = true;
+      await this.endSocket();
+      return;
+    }
+    if (performative.name === "open") {
       await this.closeAmqp10Handshake("amqp:connection:framing-error", "Unexpected AMQP 1.0 connection performative");
       return;
     }
+    // Sessions may use every channel up to channel-max, including channel 0.
     if (performative.name === "begin") {
       await this.beginAmqp10Session(frame.channel, performative.fields, performative.payload);
       return;
@@ -1443,6 +1480,7 @@ export class AmqpConnection {
       return;
     }
     if (performative.name === "end") {
+      await this.publishReplies.drain();
       this.amqp10Sessions.delete(frame.channel);
       await this.closeAmqp10Session(session);
       await this.sendAmqp10Frame({
@@ -1486,15 +1524,19 @@ export class AmqpConnection {
     try {
       const name = readAmqp10String(fields[0], "attach name");
       const remoteHandle = readAmqp10UnsignedInteger(fields[1], "attach handle", "uint");
-      if (remoteHandle > session.remoteHandleMax || session.links.has(remoteHandle)) {
-        await this.sendAmqp10Detach(session.localChannel, remoteHandle, true, "amqp:invalid-field", "AMQP 1.0 link handle is invalid or already in use");
+      if (session.links.has(remoteHandle) || session.closingHandles.has(remoteHandle)) {
+        await this.endAmqp10Session(session.localChannel, "amqp:session:handle-in-use", "AMQP 1.0 link handle is already in use");
         return;
       }
       const remoteRole = readAmqp10Boolean(fields[2], "attach role");
+      if (remoteHandle > session.remoteHandleMax) {
+        await this.refuseAmqp10Link(session, name, remoteHandle, remoteRole, "amqp:invalid-field", "AMQP 1.0 link handle exceeds the negotiated maximum");
+        return;
+      }
       const remoteSenderSettleMode = readOptionalAmqp10Ubyte(fields[3], 2, "attach sender settle mode");
       const remoteReceiverSettleMode = readOptionalAmqp10Ubyte(fields[4], 0, "attach receiver settle mode");
       if (remoteSenderSettleMode > 2 || remoteReceiverSettleMode > 1) {
-        await this.sendAmqp10Detach(session.localChannel, remoteHandle, true, "amqp:invalid-field", "AMQP 1.0 link settlement mode is invalid");
+        await this.refuseAmqp10Link(session, name, remoteHandle, remoteRole, "amqp:invalid-field", "AMQP 1.0 link settlement mode is invalid");
         return;
       }
       const sourceValue = fields[5];
@@ -1507,30 +1549,33 @@ export class AmqpConnection {
       const paired = hasAmqp10PairedLinkProperty(fields[13]);
       if (managementKind !== undefined) {
         if (!paired) {
-          await this.sendAmqp10Detach(
-            session.localChannel,
+          await this.refuseAmqp10Link(
+            session,
+            name,
             remoteHandle,
-            true,
+            remoteRole,
             "amqp:invalid-field",
             "AMQP 1.0 management links require the paired property",
           );
           return;
         }
         if (sourceTerminus.dynamic || targetTerminus.dynamic) {
-          await this.sendAmqp10Detach(
-            session.localChannel,
+          await this.refuseAmqp10Link(
+            session,
+            name,
             remoteHandle,
-            true,
+            remoteRole,
             "amqp:invalid-field",
             "AMQP 1.0 management links cannot use dynamic termini",
           );
           return;
         }
         if (managementKind === "request" && remoteSenderSettleMode !== 1) {
-          await this.sendAmqp10Detach(
-            session.localChannel,
+          await this.refuseAmqp10Link(
+            session,
+            name,
             remoteHandle,
-            true,
+            remoteRole,
             "amqp:invalid-field",
             "AMQP 1.0 management requests require settled sender mode",
           );
@@ -1550,10 +1595,11 @@ export class AmqpConnection {
         return;
       }
       if (paired) {
-        await this.sendAmqp10Detach(
-          session.localChannel,
+        await this.refuseAmqp10Link(
+          session,
+          name,
           remoteHandle,
-          true,
+          remoteRole,
           "amqp:not-implemented",
           "AMQP 1.0 link pairing is supported for management links",
         );
@@ -1568,7 +1614,7 @@ export class AmqpConnection {
           ? sourceAddress !== undefined && sourceAddress !== null
           : typeof sourceAddress !== "string")
       )) {
-        await this.sendAmqp10Detach(session.localChannel, remoteHandle, true, "amqp:invalid-field", "AMQP 1.0 receiver links require a source address");
+        await this.refuseAmqp10Link(session, name, remoteHandle, remoteRole, "amqp:invalid-field", "AMQP 1.0 receiver links require a source address");
         return;
       }
       if (!remoteRole && (
@@ -1577,11 +1623,11 @@ export class AmqpConnection {
           ? targetAddress !== undefined && targetAddress !== null
           : targetAddress === undefined)
       )) {
-        await this.sendAmqp10Detach(session.localChannel, remoteHandle, true, "amqp:invalid-field", "AMQP 1.0 sender links require a target address");
+        await this.refuseAmqp10Link(session, name, remoteHandle, remoteRole, "amqp:invalid-field", "AMQP 1.0 sender links require a target address");
         return;
       }
       if ([...session.links.values()].some((candidate) => candidate.name === name)) {
-        await this.sendAmqp10Detach(session.localChannel, remoteHandle, true, "amqp:resource-locked", "AMQP 1.0 link name is already in use on this session");
+        await this.refuseAmqp10Link(session, name, remoteHandle, remoteRole, "amqp:resource-locked", "AMQP 1.0 link name is already in use on this session");
         return;
       }
 
@@ -1720,11 +1766,50 @@ export class AmqpConnection {
       if (link !== undefined) {
         await this.closeAmqp10Link(session, link);
       }
-      const handle = fields[1]?.type === "uint" && typeof fields[1].value === "number" ? fields[1].value : 0;
       const condition = amqp10ConditionForError(error);
-      const description = error instanceof Error ? error.message : String(error);
-      await this.sendAmqp10Detach(session.localChannel, handle, true, condition, description.slice(0, 255));
+      const description = (error instanceof Error ? error.message : String(error)).slice(0, 255);
+      if (link?.registered === true) {
+        await this.sendAmqp10Detach(session, link.localHandle, true, condition, description);
+        return;
+      }
+      const [name, handle, role] = fields;
+      if (name?.type !== "string" || handle?.type !== "uint" || role?.type !== "boolean") {
+        await this.endAmqp10Session(session.localChannel, condition, description);
+        return;
+      }
+      await this.refuseAmqp10Link(session, name.value, Number(handle.value), role.value, condition, description);
     }
+  }
+
+  /**
+   * Refuses a link as AMQP 1.0 section 2.6.3 describes: the attach is answered with an
+   * empty local terminus and followed at once by a closing detach that carries the reason.
+   */
+  private async refuseAmqp10Link(
+    session: Amqp10SessionState,
+    name: string,
+    handle: number,
+    remoteRole: boolean,
+    condition: string,
+    description: string,
+  ): Promise<void> {
+    await this.sendAmqp10Frame({
+      type: AMQP10_FRAME_TYPE_AMQP,
+      channel: session.localChannel,
+      payload: encodeAmqp10Performative("attach", [
+        { type: "string", value: name },
+        { type: "uint", value: handle },
+        { type: "boolean", value: !remoteRole },
+        { type: "null" },
+        { type: "null" },
+        { type: "null" },
+        { type: "null" },
+        { type: "null" },
+        { type: "null" },
+        remoteRole ? { type: "uint", value: 0 } : { type: "null" },
+      ]),
+    });
+    await this.sendAmqp10Detach(session, handle, true, condition, description);
   }
 
   private async attachAmqp10ManagementLink(
@@ -2011,6 +2096,10 @@ export class AmqpConnection {
           && session.remoteIncomingWindow > 0
           && outstanding < link.remoteLinkCredit;
       },
+      availableDeliveries: () => Math.min(
+        session.remoteIncomingWindow,
+        link.remoteLinkCredit - ((link.localDeliveryCount - link.remoteDeliveryCount) >>> 0),
+      ),
       isConnected: () => !link.closed && !this.finished && !this.socket.destroyed,
       beginDelivery: () => undefined,
       deliver: async (deliveredQueueName, message) => {
@@ -2074,6 +2163,7 @@ export class AmqpConnection {
     const handle = readAmqp10UnsignedInteger(handleValue, "flow handle", "uint");
     const link = session.links.get(handle);
     if (link === undefined) {
+      if (session.closingHandles.has(handle)) return;
       await this.endAmqp10Session(session.localChannel, "amqp:session:unattached-handle", "AMQP 1.0 flow refers to an unattached link handle");
       return;
     }
@@ -2163,8 +2253,8 @@ export class AmqpConnection {
   ): Promise<void> {
     const remoteHandle = readAmqp10UnsignedInteger(fields[0], "transfer handle", "uint");
     const link = session.links.get(remoteHandle);
-    if (link === undefined || link.remoteRole) {
-      await this.sendAmqp10Detach(session.localChannel, remoteHandle, true, "amqp:invalid-field", "AMQP 1.0 transfer refers to an unknown or receiving link");
+    if (link?.remoteRole === true || (link === undefined && !session.closingHandles.has(remoteHandle))) {
+      await this.endAmqp10Session(session.localChannel, "amqp:session:unattached-handle", "AMQP 1.0 transfer refers to an unknown or receiving link");
       return;
     }
     if (session.incomingWindow === 0 || session.remoteOutgoingWindow === 0) {
@@ -2176,11 +2266,23 @@ export class AmqpConnection {
     session.nextIncomingId = (session.nextIncomingId + 1) >>> 0;
 
     const deliveryIdValue = fields[1];
+    if (link === undefined) {
+      // Sent before the peer saw the link close. The delivery is dropped, and its place
+      // in the session's window and delivery sequence is still accounted for.
+      if (deliveryIdValue?.type === "uint") {
+        session.nextIncomingDeliveryId = (Number(deliveryIdValue.value) + 1) >>> 0;
+      }
+      if (session.incomingWindow <= 1_024) {
+        session.incomingWindow = 2_048;
+        await this.sendAmqp10SessionFlow(session);
+      }
+      return;
+    }
     const more = readOptionalAmqp10Boolean(fields[5], false, "transfer more");
     let transfer = link.incomingTransfer;
     if (transfer === undefined) {
       if (link.incomingCredit === 0) {
-        await this.sendAmqp10Detach(session.localChannel, remoteHandle, true, "amqp:link:transfer-limit-exceeded", "AMQP 1.0 sender exceeded the granted link credit");
+        await this.sendAmqp10Detach(session, remoteHandle, true, "amqp:link:transfer-limit-exceeded", "AMQP 1.0 sender exceeded the granted link credit");
         await this.closeAmqp10Link(session, link);
         return;
       }
@@ -2198,7 +2300,7 @@ export class AmqpConnection {
         ? 0
         : readAmqp10UnsignedInteger(fields[3], "transfer message format", "uint");
       if (messageFormat !== 0) {
-        await this.sendAmqp10Detach(session.localChannel, remoteHandle, true, "amqp:link:message-size-exceeded", "AMQP 1.0 message format is unsupported");
+        await this.sendAmqp10Detach(session, remoteHandle, true, "amqp:link:message-size-exceeded", "AMQP 1.0 message format is unsupported");
         await this.closeAmqp10Link(session, link);
         return;
       }
@@ -2227,7 +2329,7 @@ export class AmqpConnection {
     if (payload.byteLength > 0) {
       transfer.payloadBytes += payload.byteLength;
       if (transfer.payloadBytes > this.settings.maxMessageSize) {
-        await this.sendAmqp10Detach(session.localChannel, remoteHandle, true, "amqp:link:message-size-exceeded", "AMQP 1.0 message exceeds the configured maximum size");
+        await this.sendAmqp10Detach(session, remoteHandle, true, "amqp:link:message-size-exceeded", "AMQP 1.0 message exceeds the configured maximum size");
         await this.closeAmqp10Link(session, link);
         return;
       }
@@ -2318,13 +2420,26 @@ export class AmqpConnection {
         message,
         undefined,
         this.brokerTraceContext(session.localChannel),
+        { deferPersistence: true },
       );
-      const outcome = result.rejected
-        ? makeAmqp10Rejected("amqp:resource-limit-exceeded", "A target queue rejected the message")
-        : result.destinations.length === 0
-          ? makeAmqp10Outcome("released")
-          : makeAmqp10Outcome("accepted");
-      await this.sendAmqp10InboundOutcome(session, link, transfer.deliveryId, outcome, transfer.settled);
+      if (transfer.settled) return;
+      await this.publishReplies.send(result.persisted, async (failure, stored) => {
+        if (link.closed) return;
+        const outcome = (stored ?? result).rejected
+          ? makeAmqp10Rejected("amqp:resource-limit-exceeded", "A target queue rejected the message")
+          : result.destinations.length === 0
+            ? makeAmqp10Outcome("released")
+            : makeAmqp10Outcome("accepted");
+        await this.sendAmqp10InboundOutcome(
+          session,
+          link,
+          transfer.deliveryId,
+          failure === undefined
+            ? outcome
+            : makeAmqp10Rejected("amqp:internal-error", failure.message.slice(0, 255)),
+          false,
+        );
+      });
     } catch (error) {
       const condition = amqp10ConditionForError(error);
       const description = error instanceof Error ? error.message : String(error);
@@ -2495,9 +2610,11 @@ export class AmqpConnection {
     }
     const handle = readAmqp10UnsignedInteger(fields[0], "detach handle", "uint");
     const link = session.links.get(handle);
+    if (session.closingHandles.delete(handle) && link === undefined) return;
+    await this.publishReplies.drain();
     const closed = readOptionalAmqp10Boolean(fields[1], false, "detach closed");
     if (link !== undefined) await this.closeAmqp10Link(session, link);
-    await this.sendAmqp10Detach(session.localChannel, handle, closed || link !== undefined);
+    await this.sendAmqp10Detach(session, handle, closed || link !== undefined);
   }
 
   private async closeAmqp10Link(session: Amqp10SessionState, link: Amqp10LinkState): Promise<void> {
@@ -2544,7 +2661,7 @@ export class AmqpConnection {
         if (link === creator || !amqp10LinkUsesQueue(link, queueName)) continue;
         await this.closeAmqp10Link(session, link);
         await this.sendAmqp10Detach(
-          session.localChannel,
+          session,
           link.remoteHandle,
           true,
           "amqp:resource-deleted",
@@ -2572,15 +2689,16 @@ export class AmqpConnection {
   }
 
   private async sendAmqp10Detach(
-    channel: number,
+    session: Amqp10SessionState,
     handle: number,
     closed: boolean,
     condition?: string,
     description = "",
   ): Promise<void> {
+    if (condition !== undefined) session.closingHandles.add(handle);
     await this.sendAmqp10Frame({
       type: AMQP10_FRAME_TYPE_AMQP,
-      channel,
+      channel: session.localChannel,
       payload: encodeAmqp10Performative("detach", [
         { type: "uint", value: handle },
         { type: "boolean", value: closed },
@@ -2725,6 +2843,7 @@ export class AmqpConnection {
       incomingWindow: 2_048,
       outgoingWindow: 2_048,
       links: new Map(),
+      closingHandles: new Set(),
       managementLinkPairs: new Map(),
       channelLimitAcquired: true,
     };
@@ -2743,6 +2862,7 @@ export class AmqpConnection {
   }
 
   private async endAmqp10Session(channel: number, condition: string, description: string): Promise<void> {
+    await this.publishReplies.drain();
     const session = this.amqp10Sessions.get(channel);
     if (session !== undefined) await this.closeAmqp10Session(session);
     this.amqp10Sessions.delete(channel);
@@ -2977,6 +3097,13 @@ export class AmqpConnection {
     }
   }
 
+  /** After a clean close the client can rely on everything it did before, also if the broker crashes. */
+  private async finishBeforeClose(): Promise<void> {
+    await this.publishReplies.drain();
+    // The broker reports a failed disk itself, and that is no reason to keep the client waiting.
+    await this.broker.waitForPersistence().catch(() => undefined);
+  }
+
   private async handleConnectionFrame(frame: AmqpFrame): Promise<void> {
     if (frame.type !== FrameType.Method) {
       await this.sendMethod(0, "connection.close", {
@@ -3007,8 +3134,10 @@ export class AmqpConnection {
       return;
     }
     if (method.name === "connection.close") {
+      await this.publishReplies.drain();
       this.finished = true;
       await this.cleanup();
+      await this.finishBeforeClose();
       await this.sendMethod(0, "connection.close-ok");
       await this.endSocket();
       return;
@@ -3149,6 +3278,7 @@ export class AmqpConnection {
       return;
     }
     this.closingConnection = true;
+    await this.publishReplies.drain();
     if (this.protocol === "amqp10") {
       const condition = amqp10Condition ?? (replyCode === 320 || replyCode === 530
         ? "amqp:unauthorized-access"
@@ -3293,6 +3423,7 @@ export class AmqpConnection {
       case "channel.open":
         throw new ChannelFault("CHANNEL_ERROR - channel is already open", 504);
       case "channel.close":
+        await this.finishBeforeClose();
         await this.sendMethod(channel.id, "channel.close-ok");
         await this.closeChannelState(channel);
         return;
@@ -3736,13 +3867,14 @@ export class AmqpConnection {
     pending: PendingPublish,
     message: BrokerMessage,
     sendPublisherConfirm = true,
-  ): Promise<void> {
+  ): Promise<BrokerPublishResult> {
     const result = await this.broker.publish(
       pending.exchange,
       pending.routingKey,
       message,
       undefined,
       this.brokerTraceContext(channel.id),
+      { deferPersistence: true },
     );
     if (pending.mandatory && result.destinations.length === 0) {
       await this.sendMethod(channel.id, "basic.return", {
@@ -3754,30 +3886,36 @@ export class AmqpConnection {
       await this.sendContent(channel.id, message);
     }
     if (sendPublisherConfirm && channel.confirmMode) {
-      await this.sendMethod(
-        channel.id,
-        result.rejected ? "basic.nack" : "basic.ack",
-        {
-          "delivery-tag": pending.confirmTag,
-          multiple: false,
-          ...(result.rejected ? { requeue: false } : {}),
-        },
-      );
+      await this.publishReplies.send(result.persisted, async (failure, stored) => {
+        if (channel.closing || channel.closed) return;
+        const rejected = (stored ?? result).rejected || failure !== undefined;
+        await this.sendMethod(
+          channel.id,
+          rejected ? "basic.nack" : "basic.ack",
+          {
+            "delivery-tag": pending.confirmTag,
+            multiple: false,
+            ...(rejected ? { requeue: false } : {}),
+          },
+        );
+      });
     }
+    return result;
   }
 
   private async commitTransaction(channel: ChannelState): Promise<void> {
     if (!channel.transacted) {
       throw new ChannelFault("PRECONDITION_FAILED - channel is not transactional", 406);
     }
+    const publications: BrokerPublishResult[] = [];
     for (const operation of channel.transactionOperations) {
       if (operation.type === "publish") {
-        await this.routePublish(channel, operation.pending, operation.message, false);
+        publications.push(await this.routePublish(channel, operation.pending, operation.message, false));
       }
     }
     for (const operation of channel.transactionOperations) {
       if (operation.type === "ack") {
-        await this.applyAcknowledgement(channel, operation.deliveryTags);
+        await this.applyAcknowledgement(channel, operation.deliveryTags, true);
       } else if (operation.type === "reject") {
         await this.applyRejection(
           channel,
@@ -3790,6 +3928,13 @@ export class AmqpConnection {
     channel.transactionOperations.length = 0;
     channel.transactionalDeliveryTags.clear();
     channel.transactionPublishCount = 0;
+    const outcomes = await Promise.allSettled([
+      ...publications.map((publication) => publication.persisted ?? publication),
+      this.broker.waitForPersistence(),
+    ]);
+    if (outcomes.some((outcome) => outcome.status === "rejected" || outcome.value?.rejected === true)) {
+      throw new ChannelFault("PRECONDITION_FAILED - partial tx completion", 406);
+    }
     await this.sendMethod(channel.id, "tx.commit-ok");
   }
 
@@ -3913,6 +4058,14 @@ export class AmqpConnection {
           )
         )
       ),
+      availableDeliveries: () => {
+        if (noAck) return Number.POSITIVE_INFINITY;
+        // Other consumers of the channel use the same slots.
+        if (channel.globalPrefetchCount !== 0) return 1;
+        return consumer.prefetchLimit === 0
+          ? Number.POSITIVE_INFINITY
+          : consumer.prefetchLimit - consumer.outstandingCount;
+      },
       deliver: async (boundQueueName, message) => {
         if (channel.closed) {
           return;
@@ -4224,11 +4377,15 @@ export class AmqpConnection {
     await this.applyAcknowledgement(channel, tags);
   }
 
-  private async applyAcknowledgement(channel: ChannelState, tags: readonly bigint[]): Promise<void> {
+  private async applyAcknowledgement(
+    channel: ChannelState,
+    tags: readonly bigint[],
+    waitForReplication = false,
+  ): Promise<void> {
     const queues = new Set<string>();
     const deliveries = tags.map((tag) => channel.unacked.get(tag)!);
     this.markDeliveriesSettling(channel, tags);
-    await this.broker.acknowledge(deliveries);
+    await this.broker.acknowledge(deliveries, { waitForReplication });
     const consumers = new Set<ConsumerState>();
     for (const tag of tags) {
       const delivery = channel.unacked.get(tag)!;
@@ -4698,6 +4855,7 @@ export class AmqpConnection {
     replyText: string,
     failedMethodName: string,
   ): Promise<void> {
+    await this.publishReplies.drain();
     if (channel.closed || channel.closing) {
       return;
     }

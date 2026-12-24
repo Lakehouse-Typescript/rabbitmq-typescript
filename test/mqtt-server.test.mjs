@@ -1431,8 +1431,14 @@ test("MQTT 5 delayed Will timers survive broker restart", async () => {
       },
     });
     await publisher.client.closeAbruptly();
-    await new Promise((resolve) => setTimeout(resolve, 200));
-    assert.equal((await server.broker.listQueues()).some((queue) => queue.name.startsWith("mqtt-will-")), true);
+    const willStored = async () => (
+      (await server.broker.listQueues()).some((queue) => queue.name.startsWith("mqtt-will-"))
+    );
+    const deadline = Date.now() + 1_500;
+    while (!await willStored() && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    assert.equal(await willStored(), true);
     await server.close();
 
     await new Promise((resolve) => setTimeout(resolve, 300));

@@ -2,15 +2,7 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
-import {
-  existsSync,
-  mkdtempSync,
-  mkdirSync,
-  readFileSync,
-  rmSync,
-  statfsSync,
-  writeFileSync,
-} from "node:fs";
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, statfsSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { createConnection } from "node:net";
 import { tmpdir } from "node:os";
@@ -820,6 +812,22 @@ test("serves AMQP over a Unix-domain socket and removes its socket file on close
     await connection?.close().catch(() => undefined);
     await server.close();
     rmSync(dataDirectory, { recursive: true, force: true });
+  }
+});
+
+test("binds a Unix-domain socket whose path is close to the system limit", async () => {
+  const directory = mkdtempSync("/tmp/rmq-");
+  const nested = join(directory, "d".repeat(95 - directory.length));
+  mkdirSync(nested);
+  const unixSocketPath = join(nested, "s.sock");
+  assert.ok(unixSocketPath.length > 100 && unixSocketPath.length <= 103);
+  const server = createRabbitMqServer({ port: 0, unixSocketPath });
+  try {
+    await server.listen();
+    assert.equal(server.unixSocketAddress(), unixSocketPath);
+  } finally {
+    await server.close();
+    rmSync(directory, { recursive: true, force: true });
   }
 });
 
@@ -4362,6 +4370,26 @@ test("commits transactional publishes and rolls back uncommitted publishes", asy
   });
 });
 
+test("refuses to commit a transaction when a full queue rejects one of its messages", async () => {
+  await withServer(async ({ host, port }) => {
+    const connection = await connect(host, port);
+    try {
+      const channel = await connection.createChannel();
+      const failure = new Promise((resolve) => channel.on("error", resolve));
+      const { queue } = await channel.assertQueue("transaction-full", {
+        arguments: { "x-max-length": 1, "x-overflow": "reject-publish" },
+      });
+      await selectTransactions(channel);
+      channel.sendToQueue(queue, Buffer.from("fits"));
+      channel.sendToQueue(queue, Buffer.from("does not fit"));
+      await assert.rejects(commitTransaction(channel));
+      assert.match((await failure).message, /PRECONDITION_FAILED - partial tx completion/);
+    } finally {
+      await connection.close();
+    }
+  });
+});
+
 test("commits transactional acknowledgements and rejections while rollback preserves deliveries", async () => {
   await withServer(async ({ host, port }) => {
     const connection = await connect(host, port);
@@ -5572,8 +5600,9 @@ test("retains quorum dead letters across a restart until every routed target acc
       durable: true,
       arguments: { "x-max-length": 0, "x-overflow": "reject-publish" },
     });
-    await channel.bindQueue("at-least-target", "at-least-dlx", "dead");
+    // The broker retries every second. The blocked queue goes first, so that no retry can succeed.
     await channel.bindQueue("at-least-blocked", "at-least-dlx", "dead");
+    await channel.bindQueue("at-least-target", "at-least-dlx", "dead");
 
     await waitForAsyncCondition(async () => {
       const snapshot = await server.broker.persistentSnapshot();

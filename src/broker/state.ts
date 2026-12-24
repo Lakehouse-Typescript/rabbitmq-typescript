@@ -5,27 +5,33 @@ import { setAmqp10MessageAnnotations } from "../protocol/amqp10/index.js";
 import { erlangPhash2, jumpConsistentHash, type ErlangHashTerm } from "./consistent-hash.js";
 import { modulusHashForRoutingKeys } from "./modulus-hash.js";
 import {
+  decodeQuorumQueueCommand,
   encodeQuorumQueueCommand,
   QuorumQueueStateMachine,
+  QuorumQueueStateMachineError,
   type QuorumDelayedRetryOptions,
 } from "./quorum-queue.js";
 import {
+  decodeRabbitMqStreamQueueCommand,
   encodeRabbitMqStreamQueueCommand,
   RabbitMqStreamQueueStateMachine,
   type RabbitMqStreamEntry,
   type RabbitMqStreamOffsetSpec,
   type RabbitMqStreamQueueOptions,
-  type RabbitMqStreamQueueSnapshot,
 } from "./stream-queue.js";
 import {
+  createRabbitMqRaftRequestId,
+  isTransientRaftError,
   RabbitMqRaftGroupUnavailableError,
   RabbitMqRaftNotLeaderError,
 } from "./raft-cluster.js";
 import type {
   RabbitMqRaftAppliedValue,
   RabbitMqRaftGroup,
+  RabbitMqRaftGroupOptions,
   RabbitMqRaftMember,
   RabbitMqRaftNode,
+  RabbitMqRaftProposalResult,
 } from "./raft-cluster.js";
 import type {
   RabbitMqAmqp10SoleConnectionOwner,
@@ -153,6 +159,8 @@ export interface BrokerConsumer {
   isRegistered?(): boolean;
   hasOutstandingDeliveries?(): boolean;
   canReceive(): boolean;
+  /** How many more messages the consumer can take while `canReceive` is true. One if absent. */
+  availableDeliveries?(): number;
   isConnected(): boolean;
   beginDelivery(): void;
   deliver(queueName: string, message: BrokerMessage): Promise<void>;
@@ -162,8 +170,35 @@ export interface BrokerConsumer {
 
 export interface BrokerPublishResult {
   readonly destinations: readonly string[];
+  /** Whether a full queue refused the message. Not final before `persisted`, if that is set. */
   readonly rejected: boolean;
+  /** For stream publishers. Absent when only the leader of the stream can tell, and has not yet. */
   readonly deduplicated?: boolean;
+  /**
+   * Set with `deferPersistence` when the message was stored: resolves once it is on disk.
+   * The publisher must not be told that the message is safe before that.
+   */
+  readonly persisted?: Promise<{ readonly rejected: boolean }>;
+}
+
+interface ReplicationResult {
+  readonly deduplicated: boolean;
+  readonly rejected: boolean;
+}
+
+/** Beyond this, publishers wait for a majority of the queue members before they send more. */
+const MAX_UNCONFIRMED_PUBLISHES = 2_048;
+const MAX_UNCONFIRMED_PUBLISH_BYTES = 16 * 1024 * 1024;
+/** Messages that one consumer of a replicated queue gets at a time, at most. */
+const MAX_MESSAGES_PER_CLAIM = 256;
+const MAX_DELIVERIES_PER_SETTLEMENT = 1_024;
+const CLUSTER_COMMAND_TIMEOUT_MS = 10_000;
+
+type ClusterCommandMetadata = Parameters<RabbitMqRaftGroupOptions["onApply"]>[1];
+
+export interface BrokerPublishOptions {
+  /** Return when the message is routed, and leave waiting for the disk to the caller. */
+  readonly deferPersistence?: boolean;
 }
 
 export interface BrokerStreamPublisherSequence {
@@ -207,6 +242,25 @@ export interface ExchangeRecord {
   readonly consistentHashSource: ConsistentHashSource | undefined;
 }
 
+interface PendingSettlements {
+  readonly deliveryIds: Map<string, string[]>;
+  readonly settled: Promise<void>;
+  readonly resolve: (settled: Promise<void>) => void;
+}
+
+interface QueueReplicas {
+  readonly groupId: string;
+  readonly memberIds: readonly string[] | undefined;
+  readonly localGroup: RabbitMqRaftGroup | undefined;
+}
+
+interface QuorumQueueCounts {
+  readonly readyCount: number;
+  readonly delayedCount: number;
+  readonly unacknowledgedCount: number;
+  readonly activeConsumerId: string | null;
+}
+
 export interface QueueRecord {
   readonly name: string;
   options: QueueOptions;
@@ -237,7 +291,26 @@ export interface QueueRecord {
   readonly ownerConnectionId?: string;
   readonly messages: BrokerMessage[];
   readyBytes: bigint;
-  readonly persistentMessages: BrokerMessage[];
+  readonly persistentMessages: MessageIndex;
+  /** No ready or delayed message of a quorum queue expires before this time. Unset when none can expire. */
+  quorumNextExpiry?: bigint | undefined;
+  /** When the expiration timer fires. */
+  expirationTimerAt?: bigint | undefined;
+  /** The size of a clustered quorum queue of which this node holds no replica. */
+  quorumCounts?: QuorumQueueCounts;
+  /** Acknowledgements that go to the queue leader together, by consumer. */
+  unsentSettlements?: PendingSettlements | undefined;
+  /** Commands for the queue leader that wait until there is one, and the number of commands so far. */
+  waitingClusterCommands?: Array<{ readonly order: number; readonly resume: () => void }> | undefined;
+  clusterCommandCount?: number;
+  /** Published messages that a majority has not confirmed yet, and publishers that wait for room. */
+  /** Messages that a full queue dropped and that still have to go to its dead letter exchange. */
+  droppedMessages?: BrokerMessage[];
+  unconfirmedPublishes?: { count: number; bytes: number; waiters: Array<() => void> };
+  /** Whether other nodes are being told about a change, and whether there has been another one since. */
+  clusterNotification?: "running" | "again";
+  /** Whether the messages here were last updated from the quorum state machine of this node. */
+  followsQuorumStateMachine?: boolean;
   readonly pendingDeadLetters: StoredPendingDeadLetter[];
   readonly consumers: BrokerConsumer[];
   activeConsumer: BrokerConsumer | undefined;
@@ -362,6 +435,7 @@ export class BrokerState {
   private clusterConsumerReset: Promise<void> | undefined;
   private clusterConsumerResetComplete = false;
   private readonly pendingClusterConsumerResets = new Set<string>();
+  private readonly runningSettlements = new Set<Promise<void>>();
   private readonly clusterConsumerResetAttempts = new Map<string, Promise<void>>();
   private clusterConsumerResetRetryTimer: NodeJS.Timeout | undefined;
   private journal: DurableJournal | undefined;
@@ -646,7 +720,7 @@ export class BrokerState {
       try {
         return await group.propose(command, { timeoutMs: Math.min(5_000, remainingMs) });
       } catch (error) {
-        if (!isTransientQuorumForwardError(error)) {
+        if (!isTransientRaftError(error)) {
           throw error;
         }
         lastError = error;
@@ -963,6 +1037,9 @@ export class BrokerState {
 
   private applyQueueMessageTtlUpdates(queue: QueueRecord, updates: readonly BrokerMessage[]): void {
     const messagesById = new Map(updates.map((message) => [message.id, message]));
+    for (const update of updates) {
+      if (queue.persistentMessages.has(update.id)) queue.persistentMessages.set(update);
+    }
     const updateArray = (messages: BrokerMessage[]) => {
       for (let index = 0; index < messages.length; index += 1) {
         const message = messages[index];
@@ -972,9 +1049,8 @@ export class BrokerState {
     };
     updateArray(queue.messages);
     updateArray(queue.delayedMessages);
-    updateArray(queue.persistentMessages);
     if (queue.quorumStateMachine !== undefined) {
-      queue.quorumStateMachine.updateMessages(queue.persistentMessages.map(encodeStoredMessage));
+      queue.quorumStateMachine.updateMessages([...queue.persistentMessages].map(encodeStoredMessage));
       this.applyQuorumSnapshot(queue, queue.quorumStateMachine.snapshot());
     }
   }
@@ -1152,7 +1228,7 @@ export class BrokerState {
         ...(ownerConnectionId === undefined ? {} : { ownerConnectionId }),
         messages: [],
         readyBytes: 0n,
-        persistentMessages: [],
+        persistentMessages: new MessageIndex(),
         pendingDeadLetters: [],
         consumers: [],
         activeConsumer: undefined,
@@ -1428,7 +1504,7 @@ export class BrokerState {
       ifEmpty?: unknown;
       messageCount?: unknown;
       index?: unknown;
-      snapshot?: unknown;
+      counts?: unknown;
       exchange?: unknown;
       binding?: unknown;
       failIfExists?: unknown;
@@ -1495,30 +1571,19 @@ export class BrokerState {
     }
     if (record.type === "queue.notify" && typeof record.name === "string") {
       const queue = this.queues.get(record.name);
-      if (queue !== undefined) {
-        if (typeof record.index !== "number" || !Number.isSafeInteger(record.index) || record.index < 0
-          || record.snapshot === undefined) {
+      // Members with a replica know the queue already. Records without counts are from older versions.
+      if (queue !== undefined
+        && record.counts !== undefined
+        && queue.quorumMemberIds?.includes(this.options.cluster?.nodeId ?? "") === false) {
+        if (typeof record.index !== "number" || !Number.isSafeInteger(record.index) || record.index < 0) {
           throw new BrokerOperationError("Cluster queue notification is invalid", 541);
         }
-        if (record.index >= (queue.quorumAppliedIndex ?? 0)) {
-          this.applyQuorumSnapshot(queue, readQuorumQueueSnapshot(record.snapshot), record.index);
-          this.scheduleQueueDispatch(queue);
-        }
+        this.followRemoteQuorumQueue(queue, readQuorumQueueCounts(record.counts), record.index);
+        this.scheduleQueueDispatch(queue);
       }
       return { ok: true };
     }
-    if (record.type === "stream.notify" && typeof record.name === "string") {
-      const queue = this.queues.get(record.name);
-      if (queue !== undefined) {
-        if (typeof record.index !== "number" || !Number.isSafeInteger(record.index) || record.index < 0
-          || record.snapshot === undefined) {
-          throw new BrokerOperationError("Cluster stream notification is invalid", 541);
-        }
-        if (queue.queueType === "stream" && record.index >= (queue.streamAppliedIndex ?? 0)) {
-          this.applyStreamSnapshot(queue, readRabbitMqStreamSnapshot(record.snapshot), record.index);
-          this.scheduleQueueDispatch(queue);
-        }
-      }
+    if (record.type === "stream.notify") {
       return { ok: true };
     }
     if (record.type === "queue.consumers.reset" && typeof record.nodeId === "string") {
@@ -1976,7 +2041,7 @@ export class BrokerState {
         quorumLeaderId: leaderId,
         messages: [],
         readyBytes: 0n,
-        persistentMessages: [],
+        persistentMessages: new MessageIndex(),
         pendingDeadLetters: [],
         consumers: [],
         activeConsumer: undefined,
@@ -2010,13 +2075,15 @@ export class BrokerState {
     const group = existingGroup ?? await cluster.node.createGroup({
       groupId,
       members: memberIds,
+      ...(applyLeaderLocator ? { firstCandidate: leaderId } : {}),
       onApply: (groupCommand, metadata) => this.applyClusterQuorumCommand(
         storedQueue.name,
         groupCommand,
-        metadata.index,
+        metadata,
       ),
     });
     this.quorumGroups.set(groupId, group);
+    this.scheduleExpiration(queue);
     if (applyLeaderLocator) {
       void group.ensureLeader(leaderId, 10_000).catch(() => undefined);
     }
@@ -2058,7 +2125,7 @@ export class BrokerState {
         streamLeaderId: leaderId,
         messages: [],
         readyBytes: 0n,
-        persistentMessages: [],
+        persistentMessages: new MessageIndex(),
         pendingDeadLetters: [],
         consumers: [],
         activeConsumer: undefined,
@@ -2092,10 +2159,11 @@ export class BrokerState {
     const group = existingGroup ?? await cluster.node.createGroup({
       groupId,
       members: memberIds,
+      ...(applyLeaderLocator ? { firstCandidate: leaderId } : {}),
       onApply: (groupCommand, metadata) => this.applyClusterStreamCommand(
         storedQueue.name,
         groupCommand,
-        metadata.index,
+        metadata,
       ),
     });
     this.streamGroups.set(groupId, group);
@@ -2146,29 +2214,55 @@ export class BrokerState {
 
   private applyClusterQuorumCommand(
     queueName: string,
-    command: Buffer,
-    appliedIndex: number,
+    encodedCommand: Buffer,
+    { index, awaited = false }: ClusterCommandMetadata,
   ): RabbitMqRaftAppliedValue {
     const queue = this.queues.get(queueName);
     const stateMachine = queue?.quorumStateMachine;
     if (queue === undefined || stateMachine === undefined) {
       throw new BrokerOperationError("Cluster quorum command targets a missing queue", 541);
     }
-    const result = stateMachine.apply(command);
-    this.applyQuorumSnapshot(queue, stateMachine.snapshot(), appliedIndex);
-    if (result !== null) {
+    const command = decodeQuorumQueueCommand(encodedCommand);
+    const reads = isQuorumQueueRead(command.type);
+    // Every replica applies the command, but only the one that was asked for the contents copies them.
+    let result: RabbitMqRaftAppliedValue;
+    try {
+      result = reads && !awaited ? null : stateMachine.apply(command);
+    } catch (error) {
+      // Every replica refuses the command in the same way, also when it replays its log. Only the
+      // node that sent it has to know.
+      if (!(error instanceof QuorumQueueStateMachineError)) throw error;
+      result = { ok: false, message: error.message, replyCode: 541 };
+    }
+    this.followQuorumStateMachine(queue, stateMachine, index);
+    if (result !== null && !reads) {
       this.scheduleQueueDispatch(queue);
     }
-    return {
-      result: result ?? null,
-      snapshot: stateMachine.apply(encodeQuorumQueueCommand({ version: 1, type: "inspect" })),
-    };
+    return awaited ? { result: result ?? null, counts: { ...quorumQueueCounts(stateMachine) } } : null;
+  }
+
+  private hasQuorumReplica(queue: QueueRecord): boolean {
+    return queue.quorumGroupId === undefined || this.quorumGroups.has(queue.quorumGroupId);
+  }
+
+  /** Updates a queue that is replicated by other nodes only. */
+  private followRemoteQuorumQueue(
+    queue: QueueRecord,
+    counts: QuorumQueueCounts,
+    index: number,
+    contents?: ReturnType<QuorumQueueStateMachine["snapshot"]>,
+  ): void {
+    if (index < (queue.quorumAppliedIndex ?? 0)) return;
+    if (contents !== undefined) this.applyQuorumSnapshot(queue, contents, index);
+    queue.quorumAppliedIndex = index;
+    queue.quorumCounts = counts;
+    this.updateQuorumActiveConsumer(queue, counts.activeConsumerId);
   }
 
   private async applyQuorumQueueCommand(
     queue: QueueRecord,
     command: Parameters<typeof encodeQuorumQueueCommand>[0],
-    notify = command.type !== "inspect",
+    notify = !isQuorumQueueRead(command.type),
   ): Promise<unknown> {
     if (command.type !== "consumer.resetNode" && this.pendingClusterConsumerResets.has(queue.name)) {
       await this.resetClusterConsumerNode(queue);
@@ -2177,43 +2271,46 @@ export class BrokerState {
     if (stateMachine === undefined) {
       throw new BrokerOperationError("Queue " + queue.name + " is not a quorum queue", 541);
     }
+    if (queue.quorumGroupId !== undefined) this.sendSettlements(queue);
     const encoded = encodeQuorumQueueCommand(command);
     if (queue.quorumGroupId === undefined || this.options.cluster === undefined) {
       const result = stateMachine.apply(encoded);
-      this.applyQuorumSnapshot(queue, stateMachine.snapshot());
+      this.followQuorumStateMachine(queue, stateMachine);
       if (command.type !== "delete") {
         throwQuorumCommandFailure(result);
       }
       return result;
     }
     const localGroup = this.quorumGroups.get(queue.quorumGroupId);
-    const initialMemberId = queue.quorumMemberIds?.[0];
-    if (localGroup === undefined && initialMemberId === undefined) {
-      throw new BrokerOperationError("Cluster quorum queue has no configured members", 541);
-    }
-    let proposal: Awaited<ReturnType<RabbitMqRaftNode["forwardToLeader"]>>;
-    if (localGroup === undefined) {
-      proposal = await this.forwardQuorumQueueCommand(queue, encoded, command.type === "inspect");
-    } else {
-      try {
-        proposal = await localGroup.propose(encoded, { timeoutMs: 10_000 });
-      } catch (error) {
-        const retryTransientInspect = command.type === "inspect" && isTransientQuorumForwardError(error);
-        if (!isSafeToRetryQuorumMember(error) && !retryTransientInspect) throw error;
-        proposal = await this.forwardQuorumQueueCommand(queue, encoded, retryTransientInspect);
+    const proposal = await this.proposeInOrder(
+      queue,
+      { groupId: queue.quorumGroupId, memberIds: queue.quorumMemberIds, localGroup },
+      encoded,
+    );
+    if (isRepeatedCommand(proposal.value)) {
+      const acknowledges = command.type === "settle" && !command.requeue;
+      if (!acknowledges && !QUORUM_COMMANDS_WITHOUT_RESULT.has(command.type)) {
+        throw new BrokerOperationError("The cluster carried out the queue operation, but its result was lost", 541);
       }
+      return null;
     }
     if (!isRecord(proposal.value) || !Object.hasOwn(proposal.value, "result")) {
       throw new BrokerOperationError("Cluster quorum proposal result is invalid", 541);
     }
-    const snapshot = readQuorumQueueSnapshot(proposal.value.snapshot);
-    this.applyQuorumSnapshot(queue, snapshot, proposal.index);
     const result = proposal.value.result;
+    if (localGroup === undefined) {
+      this.followRemoteQuorumQueue(
+        queue,
+        readQuorumQueueCounts(proposal.value.counts),
+        proposal.index,
+        command.type === "inspect" ? readQuorumQueueSnapshot(result) : undefined,
+      );
+    }
     if (command.type !== "delete") {
       throwQuorumCommandFailure(result);
     }
-    if (notify && (command.type !== "claim" || result !== null)) {
-      await this.notifyClusterQueue(queue);
+    if (notify && !(command.type === "claim" && (result === null || (Array.isArray(result) && result.length === 0)))) {
+      this.notifyClusterQueue(queue);
     }
     return result;
   }
@@ -2234,7 +2331,7 @@ export class BrokerState {
         type: "consumer.resetNode",
         nodeId: cluster.nodeId,
       }, false);
-      await this.notifyClusterQueue(queue, false);
+      this.notifyClusterQueue(queue);
       await this.clearClusterConsumerQueueHistory(queue.name, queue.quorumGroupId as string, cluster.nodeId);
       this.pendingClusterConsumerResets.delete(queue.name);
     })();
@@ -2303,28 +2400,27 @@ export class BrokerState {
 
   private applyClusterStreamCommand(
     queueName: string,
-    command: Buffer,
-    appliedIndex: number,
+    encodedCommand: Buffer,
+    { index, awaited = false }: ClusterCommandMetadata,
   ): RabbitMqRaftAppliedValue {
     const queue = this.queues.get(queueName);
     const stateMachine = queue?.streamStateMachine;
     if (queue === undefined || stateMachine === undefined) {
       throw new BrokerOperationError("Cluster stream command targets a missing stream", 541);
     }
-    const result = stateMachine.apply(command);
-    const snapshot = stateMachine.snapshot();
-    this.applyStreamSnapshot(queue, snapshot, appliedIndex);
-    this.scheduleQueueDispatch(queue);
-    return {
-      result: result ?? null,
-      snapshot: snapshot as unknown as RabbitMqRaftAppliedValue,
-    };
+    const command = decodeRabbitMqStreamQueueCommand(encodedCommand);
+    const result = command.type !== "append" && !awaited ? null : stateMachine.apply(command);
+    queue.streamAppliedIndex = index;
+    if (command.type === "append") {
+      this.followStreamAppend(queue, stateMachine, result);
+      this.scheduleQueueDispatch(queue);
+    }
+    return awaited ? { result: result ?? null } : null;
   }
 
   private async applyStreamQueueCommand(
     queue: QueueRecord,
     command: Parameters<typeof encodeRabbitMqStreamQueueCommand>[0],
-    notify = command.type !== "inspect",
   ): Promise<unknown> {
     const stateMachine = queue.streamStateMachine;
     if (stateMachine === undefined) {
@@ -2337,87 +2433,56 @@ export class BrokerState {
     if (queue.streamGroupId === undefined || this.options.cluster === undefined) {
       const result = stateMachine.apply(encoded);
       throwStreamCommandFailure(result);
-      this.applyStreamSnapshot(queue, stateMachine.snapshot());
+      if (command.type === "append") this.followStreamAppend(queue, stateMachine, result);
       return result;
     }
     const groupId = queue.streamGroupId;
-    const memberIds = queue.streamMemberIds;
     const localGroup = this.streamGroups.get(groupId);
-    const initialMemberId = memberIds?.[0];
-    if (memberIds === undefined || memberIds.length === 0 || initialMemberId === undefined) {
-      throw new BrokerOperationError("Cluster stream has no configured members", 541);
-    }
-    const proposal = localGroup === undefined
-      ? await this.options.cluster.node.forwardToLeader(
-        groupId,
-        initialMemberId,
-        encoded,
-        { timeoutMs: 10_000 },
-      )
-      : await localGroup.propose(encoded, { timeoutMs: 10_000 });
+    const proposal = await this.proposeInOrder(
+      queue,
+      { groupId, memberIds: queue.streamMemberIds, localGroup },
+      encoded,
+    );
+    if (isRepeatedCommand(proposal.value)) return null;
     if (!isRecord(proposal.value) || !Object.hasOwn(proposal.value, "result")) {
       throw new BrokerOperationError("Cluster stream proposal result is invalid", 541);
     }
-    const snapshot = readRabbitMqStreamSnapshot(proposal.value.snapshot);
-    this.applyStreamSnapshot(queue, snapshot, proposal.index);
     const result = proposal.value.result;
     throwStreamCommandFailure(result);
-    if (notify) {
-      await this.notifyClusterStream(queue);
+    if (localGroup === undefined
+      && proposal.index >= (queue.streamAppliedIndex ?? 0)
+      && isRecord(result)
+      && typeof result.firstOffset === "string"
+      && typeof result.nextOffset === "string") {
+      stateMachine.followPosition(result as Parameters<typeof stateMachine.followPosition>[0]);
+      queue.streamAppliedIndex = proposal.index;
     }
     return result;
   }
 
-  private async notifyClusterStream(queue: QueueRecord): Promise<void> {
-    if (queue.streamGroupId === undefined || this.options.cluster === undefined) {
-      return;
-    }
-    await this.ensureClusterConsumerState();
-    const metadataGroup = this.metadataGroup;
-    if (metadataGroup === undefined) {
-      return;
-    }
-    await this.proposeClusterMetadata(metadataGroup, Buffer.from(JSON.stringify({
-      version: 1,
-      type: "stream.notify",
-      name: queue.name,
-      index: queue.streamAppliedIndex ?? 0,
-      snapshot: queue.streamStateMachine?.snapshot(),
-    }), "utf8"));
-  }
-
-  private applyStreamSnapshot(
+  /** Updates the queue after its state machine appended one entry. */
+  private followStreamAppend(
     queue: QueueRecord,
-    snapshot: RabbitMqStreamQueueSnapshot,
-    appliedIndex?: number,
+    stateMachine: RabbitMqStreamQueueStateMachine,
+    result: RabbitMqRaftAppliedValue,
   ): void {
-    const stateMachine = queue.streamStateMachine;
-    if (stateMachine === undefined) {
-      throw new BrokerOperationError("Stream snapshot targets a non-stream queue", 541);
+    if (!isRecord(result) || typeof result.offset !== "string") return;
+    if (this.usesExternalStreamStorage(queue)) {
+      stateMachine.discardLastMessageBody();
+      return;
     }
-    if (appliedIndex !== undefined) {
-      if (appliedIndex < (queue.streamAppliedIndex ?? 0)) {
-        return;
-      }
-      queue.streamAppliedIndex = appliedIndex;
+    const entry = stateMachine.lastEntry();
+    if (entry !== undefined) {
+      const message = decodeStoredMessage(entry.message);
+      queue.messages.push(message);
+      queue.persistentMessages.set(message);
+      queue.readyBytes += BigInt(message.body.byteLength);
     }
-    const externalStorage = this.usesExternalStreamStorage(queue);
-    const retainedSnapshot = externalStorage
-      ? {
-        ...snapshot,
-        entries: snapshot.entries.map((entry) => ({
-          ...entry,
-          message: { ...entry.message, body: "" },
-        })),
-      }
-      : snapshot;
-    stateMachine.restore(retainedSnapshot);
-    const messages = externalStorage
-      ? []
-      : snapshot.entries.map((entry) => decodeStoredMessage(entry.message));
-    queue.messages.splice(0, queue.messages.length, ...messages);
-    queue.persistentMessages.splice(0, queue.persistentMessages.length, ...messages);
-    queue.readyBytes = messages.reduce((bytes, message) => bytes + BigInt(message.body.byteLength), 0n);
+    const evictedCount = Array.isArray(result.evictedMessageIds) ? result.evictedMessageIds.length : 0;
+    for (const message of queue.messages.splice(0, evictedCount)) {
+      queue.persistentMessages.delete(message.id);
+      queue.readyBytes -= BigInt(message.body.byteLength);
+    }
   }
 
   private usesExternalStreamStorage(queue: QueueRecord): boolean {
@@ -2430,92 +2495,244 @@ export class BrokerState {
       && this.journal.importStreamEntries !== undefined;
   }
 
-  private async forwardQuorumQueueCommand(
+  /**
+   * Hands a command to the leader of a replicated queue. Callers do not wait for each other, and the
+   * leader still gets their commands in the order of the calls, also when it has to be found first.
+   */
+  private async proposeInOrder(
     queue: QueueRecord,
+    replicas: QueueReplicas,
     command: Buffer,
-    retryTransient = false,
-  ): Promise<Awaited<ReturnType<RabbitMqRaftNode["forwardToLeader"]>>> {
-    const cluster = this.options.cluster;
-    const groupId = queue.quorumGroupId;
-    const memberIds = queue.quorumMemberIds;
-    if (cluster === undefined || groupId === undefined || memberIds === undefined || memberIds.length === 0) {
-      throw new BrokerOperationError("Cluster quorum queue has no configured members", 541);
-    }
+  ): Promise<RabbitMqRaftProposalResult> {
+    const order = (queue.clusterCommandCount ?? 0) + 1;
+    queue.clusterCommandCount = order;
     const deadline = Date.now() + 12_000;
-    let lastError: unknown;
-    while (Date.now() < deadline) {
-      for (const memberId of memberIds) {
-        const remainingMs = deadline - Date.now();
-        if (remainingMs <= 0) {
-          break;
+    const requestId = createRabbitMqRaftRequestId();
+    // A member sees in its own log whether the command was accepted, even if the leader fails
+    // before it can answer.
+    const watch = replicas.localGroup?.watchRequest(requestId);
+    let result: RabbitMqRaftProposalResult | undefined;
+    const applied = watch?.applied.then((value) => (result = value));
+    applied?.catch(() => undefined);
+    try {
+      for (let attempt = 0; ; attempt += 1) {
+        if (queue.waitingClusterCommands !== undefined) {
+          const waiting = queue.waitingClusterCommands;
+          await new Promise<void>((resume) => waiting.push({ order, resume }));
         }
+        if (result !== undefined) return result;
         try {
-          return await cluster.node.forwardToLeader(
-            groupId,
-            memberId,
-            command,
-            { timeoutMs: Math.min(10_000, remainingMs) },
-          );
+          const proposal = this.proposeToLeader(replicas, command, attempt > 0, requestId);
+          return await (applied === undefined ? proposal : Promise.race([applied, proposal.then(() => applied)]));
         } catch (error) {
-          if (!isSafeToRetryQuorumMember(error)
-            && !(retryTransient && isTransientQuorumForwardError(error))) {
-            throw error;
+          if (result !== undefined) return result;
+          if (this.stopped || Date.now() >= deadline || !isTransientRaftError(error)) throw error;
+          if (queue.waitingClusterCommands === undefined) {
+            queue.waitingClusterCommands = [];
+            void this.waitForQueueLeader(queue, replicas);
           }
-          lastError = error;
         }
       }
-      await new Promise<void>((resolveDelay) => setTimeout(resolveDelay, 25));
+    } finally {
+      watch?.stop();
     }
-    if (lastError instanceof Error) {
-      throw lastError;
-    }
-    throw new BrokerOperationError("Cluster quorum queue has no available leader", 541);
   }
 
-  private async notifyClusterQueue(queue: QueueRecord, ensureConsumerState = true): Promise<void> {
-    if (queue.quorumGroupId === undefined || this.options.cluster === undefined) {
-      return;
-    }
-    if (ensureConsumerState) {
-      await this.ensureClusterConsumerState();
-    }
-    const metadataGroup = this.metadataGroup;
-    if (metadataGroup === undefined) {
-      return;
-    }
-    try {
-      await this.proposeClusterMetadata(metadataGroup, Buffer.from(JSON.stringify({
-        version: 1,
-        type: "queue.notify",
-        name: queue.name,
-        index: queue.quorumAppliedIndex ?? 0,
-        snapshot: {
-          readyMessages: queue.messages.map(encodeStoredMessage),
-          delayedMessages: queue.delayedMessages.map(encodeStoredMessage),
-          messages: queue.persistentMessages.map(encodeStoredMessage),
-          pendingDeadLetters: queue.pendingDeadLetters.map((pending) => ({
-            sourceMessageId: pending.sourceMessageId,
-            message: pending.message,
-          })),
-          readyCount: queue.messages.length + queue.delayedCount,
-          delayedCount: queue.delayedCount,
-          unacknowledgedCount: queue.persistentMessages.length
-            - queue.messages.length
-            - queue.delayedCount
-            - queue.pendingDeadLetters.length,
-          activeConsumerId: queue.quorumGroupId !== undefined
-            && this.quorumGroups.has(queue.quorumGroupId)
-            ? queue.quorumStateMachine?.snapshot().activeConsumerId ?? null
-            : queue.quorumActiveConsumerId ?? null,
-        },
-      }), "utf8"));
-    } catch (error) {
+  private async proposeToLeader(
+    { groupId, memberIds, localGroup }: QueueReplicas,
+    command: Buffer,
+    askOtherMembers: boolean,
+    requestId = createRabbitMqRaftRequestId(),
+  ): Promise<RabbitMqRaftProposalResult> {
+    const options = { timeoutMs: CLUSTER_COMMAND_TIMEOUT_MS, requestId };
+    let lastError: unknown;
+    if (localGroup !== undefined) {
       try {
-        this.onError(error instanceof Error ? error : new Error(String(error)));
-      } catch {
-        // Error reporting is isolated from queue delivery.
+        return await localGroup.propose(command, options);
+      } catch (error) {
+        if (!askOtherMembers || !isSafeToRetryQuorumMember(error)) throw error;
+        lastError = error;
       }
     }
+    const node = this.options.cluster?.node;
+    if (node === undefined || memberIds === undefined || memberIds.length === 0) {
+      throw new BrokerOperationError("Cluster queue has no configured members", 541);
+    }
+    for (const memberId of memberIds) {
+      try {
+        const proposal = await node.forwardToLeader(groupId, memberId, command, options);
+        await localGroup?.waitUntilApplied(proposal.index);
+        return proposal;
+      } catch (error) {
+        if (!isSafeToRetryQuorumMember(error)) throw error;
+        lastError = error;
+      }
+    }
+    throw lastError;
+  }
+
+  /**
+   * Lets the waiting commands of a queue go on, in their order, once it has a leader. By then this
+   * node has also applied everything that the previous leader had accepted.
+   */
+  private async waitForQueueLeader(queue: QueueRecord, replicas: QueueReplicas): Promise<void> {
+    const barrier = encodeQuorumQueueCommand({ version: 1, type: "barrier" });
+    const deadline = Date.now() + 12_000;
+    while (!this.stopped && Date.now() < deadline && this.queues.get(queue.name) === queue) {
+      await new Promise<void>((resolve) => setTimeout(resolve, 25));
+      try {
+        await this.proposeToLeader(replicas, barrier, true);
+        break;
+      } catch {
+        // The commands report the reason themselves if this takes too long.
+      }
+    }
+    const waiting = queue.waitingClusterCommands ?? [];
+    queue.waitingClusterCommands = undefined;
+    for (const { resume } of waiting.sort((left, right) => left.order - right.order)) resume();
+  }
+
+  /** Acknowledges a delivery of a replicated queue, together with others that arrive at the same time. */
+  private settleReplicatedDelivery(queue: QueueRecord, consumerId: string, deliveryId: string): Promise<void> {
+    let pending = queue.unsentSettlements;
+    if (pending === undefined) {
+      let resolve: PendingSettlements["resolve"] = () => undefined;
+      const settled = new Promise<void>((resolveSettled) => {
+        resolve = resolveSettled;
+      });
+      settled.catch(() => undefined);
+      pending = { deliveryIds: new Map(), settled, resolve };
+      queue.unsentSettlements = pending;
+      setImmediate(() => this.sendSettlements(queue));
+    }
+    const deliveryIds = pending.deliveryIds.get(consumerId);
+    if (deliveryIds === undefined) {
+      pending.deliveryIds.set(consumerId, [deliveryId]);
+    } else {
+      deliveryIds.push(deliveryId);
+    }
+    return pending.settled;
+  }
+
+  /** Sends the collected acknowledgements. Every other command of the queue goes after them. */
+  private sendSettlements(queue: QueueRecord): void {
+    const pending = queue.unsentSettlements;
+    if (pending === undefined) return;
+    queue.unsentSettlements = undefined;
+    const settlements: Array<Promise<void>> = [];
+    for (const [consumerId, deliveryIds] of pending.deliveryIds) {
+      for (let start = 0; start < deliveryIds.length; start += MAX_DELIVERIES_PER_SETTLEMENT) {
+        settlements.push(this.settleReplicated(
+          queue,
+          consumerId,
+          deliveryIds.slice(start, start + MAX_DELIVERIES_PER_SETTLEMENT),
+        ));
+      }
+    }
+    const settled = Promise.all(settlements).then(() => undefined);
+    this.runningSettlements.add(settled);
+    const finish = (): void => {
+      this.runningSettlements.delete(settled);
+    };
+    settled.then(finish, finish);
+    pending.resolve(settled);
+  }
+
+  private async settleReplicated(
+    queue: QueueRecord,
+    consumerId: string,
+    deliveryIds: readonly string[],
+  ): Promise<void> {
+    while (!this.stopped && this.queues.get(queue.name) === queue) {
+      try {
+        await this.applyQuorumQueueCommand(queue, {
+          version: 1,
+          type: "settle",
+          consumerId,
+          deliveryIds,
+          requeue: false,
+          deliveryFailed: false,
+        });
+        return;
+      } catch (error) {
+        if (this.stopped || this.queues.get(queue.name) !== queue) return;
+        this.reportError(error);
+        if (error instanceof BrokerOperationError) return;
+        // Settling twice is harmless, and until it succeeds the messages stay with the consumer.
+        await new Promise<void>((resolve) => setTimeout(resolve, 1_000).unref());
+      }
+    }
+  }
+
+  /** Waits for the acknowledgements that are on their way to other nodes, so that a shutdown keeps them. */
+  async finishSettlements(timeoutMs: number): Promise<void> {
+    for (const queue of this.queues.values()) this.sendSettlements(queue);
+    if (this.runningSettlements.size === 0) return;
+    let timer: NodeJS.Timeout | undefined;
+    await Promise.race([
+      Promise.allSettled(this.runningSettlements),
+      new Promise<void>((resolve) => {
+        timer = setTimeout(resolve, timeoutMs);
+      }),
+    ]);
+    clearTimeout(timer);
+  }
+
+  private reportError(error: unknown): void {
+    try {
+      this.onError(error instanceof Error ? error : new Error(String(error)));
+    } catch {
+      // Error reporting is isolated from the operation that failed.
+    }
+  }
+
+  /**
+   * Tells the nodes without a replica of this queue that it changed, so that they can serve their
+   * consumers. Changes that happen in the meantime are covered by one more notification.
+   */
+  private notifyClusterQueue(queue: QueueRecord): void {
+    const cluster = this.options.cluster;
+    const memberIds = queue.quorumMemberIds;
+    if (cluster === undefined || queue.quorumGroupId === undefined || memberIds === undefined
+      || cluster.node.clusterMemberIds().every((memberId) => memberIds.includes(memberId))) {
+      return;
+    }
+    if (queue.clusterNotification !== undefined) {
+      queue.clusterNotification = "again";
+      return;
+    }
+    void this.sendClusterQueueNotifications(queue).finally(() => {
+      delete queue.clusterNotification;
+    });
+  }
+
+  private async sendClusterQueueNotifications(queue: QueueRecord): Promise<void> {
+    do {
+      queue.clusterNotification = "running";
+      try {
+        await this.ensureClusterConsumerState();
+        if (this.metadataGroup === undefined) return;
+        await this.proposeClusterMetadata(this.metadataGroup, Buffer.from(JSON.stringify({
+          version: 1,
+          type: "queue.notify",
+          name: queue.name,
+          index: queue.quorumAppliedIndex ?? 0,
+          counts: this.hasQuorumReplica(queue) && queue.quorumStateMachine !== undefined
+            ? quorumQueueCounts(queue.quorumStateMachine)
+            : queue.quorumCounts,
+        }), "utf8"));
+      } catch (error) {
+        if (this.stopped || this.queues.get(queue.name) !== queue) return;
+        try {
+          this.onError(error instanceof Error ? error : new Error(String(error)));
+        } catch {
+          // Error reporting is isolated from queue delivery.
+        }
+        // Without the notification consumers on other nodes would wait for messages that are there.
+        await new Promise<void>((resolve) => setTimeout(resolve, 1_000).unref());
+        queue.clusterNotification = "again";
+      }
+    } while (queue.clusterNotification !== "running" && !this.stopped && this.queues.get(queue.name) === queue);
   }
 
   private async synchronizeClusterMetadata(): Promise<void> {
@@ -2552,9 +2769,9 @@ export class BrokerState {
     consumer: BrokerConsumer,
   ): Promise<string> {
     const cluster = this.options.cluster;
-    const groupId = queue.quorumGroupId;
+    const groupId = clusterGroupIdForQueue(queue);
     if (cluster === undefined || groupId === undefined) {
-      throw new BrokerOperationError("Cluster consumer registration requires a quorum queue", 541);
+      throw new BrokerOperationError("Cluster consumer registration requires a replicated queue", 541);
     }
     await this.ensureClusterConsumerState();
     if (
@@ -2586,7 +2803,7 @@ export class BrokerState {
     if (!result.ok) {
       throw new BrokerOperationError(result.message, result.replyCode);
     }
-    if (queue.singleActiveConsumer) {
+    if (queue.singleActiveConsumer && queue.quorumGroupId !== undefined) {
       try {
         await this.applyQuorumQueueCommand(queue, {
           version: 1,
@@ -2838,29 +3055,80 @@ export class BrokerState {
           messageId: sourceMessageId,
         }),
       };
-    });
+    }, { waitForDisk: false });
   }
 
-  private async refreshClusteredQuorumQueue(queue: QueueRecord): Promise<void> {
+  /**
+   * Makes this node see everything that was accepted before. A node without a replica learns
+   * the size of the queue, and its messages only when asked to.
+   */
+  private async refreshClusteredQuorumQueue(queue: QueueRecord, withMessages = false): Promise<void> {
     if (queue.quorumGroupId === undefined || this.options.cluster === undefined) {
       return;
     }
-    await this.applyQuorumQueueCommand(queue, { version: 1, type: "inspect" });
+    await this.applyQuorumQueueCommand(queue, {
+      version: 1,
+      type: withMessages && !this.hasQuorumReplica(queue) ? "inspect" : "barrier",
+    });
   }
 
   private async refreshClusteredStreamQueue(queue: QueueRecord): Promise<void> {
     if (queue.streamGroupId === undefined || this.options.cluster === undefined) {
       return;
     }
-    await this.applyStreamQueueCommand(queue, { version: 1, type: "inspect" }, false);
+    await this.applyStreamQueueCommand(queue, { version: 1, type: "barrier" });
   }
 
-  private async refreshClusteredQuorumQueues(): Promise<void> {
-    const clusteredQueues = [...this.queues.values()].filter((queue) => (
-      queue.quorumGroupId !== undefined
-      && (queue.maxLength !== undefined || queue.maxLengthBytes !== undefined)
-    ));
-    await Promise.all(clusteredQueues.map((queue) => this.refreshClusteredQuorumQueue(queue)));
+  /** Updates the queue after its state machine on this node applied a command. */
+  private followQuorumStateMachine(
+    queue: QueueRecord,
+    stateMachine: QuorumQueueStateMachine,
+    appliedIndex?: number,
+  ): void {
+    const changes = stateMachine.takeChanges();
+    const outdated = appliedIndex !== undefined && appliedIndex < (queue.quorumAppliedIndex ?? 0);
+    if (outdated || changes === undefined || queue.followsQuorumStateMachine !== true) {
+      this.applyQuorumSnapshot(queue, stateMachine.snapshot(), appliedIndex);
+      queue.followsQuorumStateMachine = !outdated;
+      return;
+    }
+    if (appliedIndex !== undefined) queue.quorumAppliedIndex = appliedIndex;
+    delete queue.quorumCounts;
+    for (const change of changes) {
+      if (change.type === "removed") {
+        queue.persistentMessages.delete(change.messageId);
+        continue;
+      }
+      const message = decodeStoredMessage(change.message);
+      queue.persistentMessages.set(message);
+      if (change.type === "ready") {
+        if (message.expiresAt !== undefined
+          && (queue.quorumNextExpiry === undefined || message.expiresAt < queue.quorumNextExpiry)) {
+          queue.quorumNextExpiry = message.expiresAt;
+        }
+        queue.messages.splice(change.index, 0, message);
+        queue.readyBytes += BigInt(message.body.byteLength);
+      } else {
+        queue.messages.shift();
+        queue.readyBytes -= BigInt(message.body.byteLength);
+        if (change.type === "dropped") queue.persistentMessages.delete(message.id);
+      }
+    }
+    this.updateQuorumActiveConsumer(queue, stateMachine.activeConsumer ?? null);
+    this.scheduleExpiration(queue);
+  }
+
+  private updateQuorumActiveConsumer(queue: QueueRecord, activeConsumerId: string | null | undefined): void {
+    if (queue.quorumGroupId === undefined || !queue.singleActiveConsumer || activeConsumerId === undefined) return;
+    if (activeConsumerId === null) {
+      delete queue.quorumActiveConsumerId;
+      queue.activeConsumer = undefined;
+      return;
+    }
+    queue.quorumActiveConsumerId = activeConsumerId;
+    queue.activeConsumer = queue.consumers.find((consumer) => (
+      this.options.cluster?.nodeId + ":" + this.consumerDeliveryId(consumer)
+    ) === activeConsumerId);
   }
 
   private applyQuorumSnapshot(
@@ -2877,33 +3145,19 @@ export class BrokerState {
     const readyMessages = snapshot.readyMessages.map(decodeStoredMessage);
     const delayedMessages = snapshot.delayedMessages.map(decodeStoredMessage);
     const messages = snapshot.messages.map(decodeStoredMessage);
-    queue.messages.splice(0, queue.messages.length, ...readyMessages);
-    queue.delayedMessages.splice(0, queue.delayedMessages.length, ...delayedMessages);
+    replaceContents(queue.messages, readyMessages);
+    replaceContents(queue.delayedMessages, delayedMessages);
     queue.delayedCount = snapshot.delayedCount;
     queue.readyBytes = readyMessages.reduce((bytes, message) => bytes + BigInt(message.body.byteLength), 0n);
-    queue.persistentMessages.splice(0, queue.persistentMessages.length, ...messages);
-    queue.pendingDeadLetters.splice(
-      0,
-      queue.pendingDeadLetters.length,
-      ...snapshot.pendingDeadLetters.map((pending) => ({
+    queue.persistentMessages.replace(messages);
+    replaceContents(queue.pendingDeadLetters, snapshot.pendingDeadLetters.map((pending) => ({
         sourceMessageId: pending.sourceMessageId,
         message: { ...pending.message },
-      })),
-    );
-    if (queue.quorumGroupId !== undefined && queue.singleActiveConsumer) {
-      if (snapshot.activeConsumerId === null) {
-        delete queue.quorumActiveConsumerId;
-      } else if (snapshot.activeConsumerId !== undefined) {
-        queue.quorumActiveConsumerId = snapshot.activeConsumerId;
-      }
-      queue.activeConsumer = snapshot.activeConsumerId === undefined
-        ? queue.activeConsumer
-        : snapshot.activeConsumerId === null
-          ? undefined
-          : queue.consumers.find((consumer) => (
-          this.options.cluster?.nodeId + ":" + this.consumerDeliveryId(consumer)
-        ) === snapshot.activeConsumerId);
-    }
+      })));
+    queue.followsQuorumStateMachine = false;
+    delete queue.quorumCounts;
+    queue.quorumNextExpiry = earliestExpiry(queue);
+    this.updateQuorumActiveConsumer(queue, snapshot.activeConsumerId);
     this.scheduleExpiration(queue);
     this.scheduleDelayedRetry(queue);
     this.scheduleDeadLetterWorker(queue);
@@ -2948,9 +3202,10 @@ export class BrokerState {
       groupId,
       members: requestedMemberIds,
       allowJoiningNode: true,
-      onApply: (command, metadata) => this.applyClusterQuorumCommand(queueName, command, metadata.index),
+      onApply: (command, metadata) => this.applyClusterQuorumCommand(queueName, command, metadata),
     });
     this.quorumGroups.set(groupId, group);
+    this.scheduleExpiration(queue);
     return true;
   }
 
@@ -3113,7 +3368,7 @@ export class BrokerState {
       apply: () => {
         this.streamOffsets.set(key, record);
       },
-    }));
+    }), { waitForDisk: false });
   }
 
   queryStreamOffset(username: string, reference: string, stream: string): bigint | undefined {
@@ -3519,7 +3774,7 @@ export class BrokerState {
       if (queue.queueType !== "stream" && ifUnused && queue.consumers.length > 0) {
         throw new BrokerOperationError("Queue has active consumers", 406);
       }
-      if (queue.queueType !== "stream" && ifEmpty && queue.messages.length + queue.delayedCount > 0) {
+      if (queue.queueType !== "stream" && ifEmpty && queueMessageCount(queue) > 0) {
         throw new BrokerOperationError("Queue contains messages", 406);
       }
       const autoDeleteExchanges = this.planAutoDeleteExchanges(
@@ -3659,7 +3914,7 @@ export class BrokerState {
     await this.refreshClusteredQuorumQueue(current);
     return this.transact(() => {
       const queue = this.getQueue(name, connectionId);
-      const count = queue.messages.length + queue.delayedCount;
+      const count = queueMessageCount(queue);
       const readyIds = new Set([
         ...queue.messages.map((message) => message.id),
         ...queue.delayedMessages.map((message) => message.id),
@@ -3675,14 +3930,11 @@ export class BrokerState {
         apply: async () => {
           if (queue.quorumStateMachine !== undefined) {
             await this.applyQuorumQueueCommand(queue, { version: 1, type: "purge" });
+            return count;
           }
           queue.messages.length = 0;
           queue.readyBytes = 0n;
-          queue.persistentMessages.splice(
-            0,
-            queue.persistentMessages.length,
-            ...queue.persistentMessages.filter((message) => !readyIds.has(message.id)),
-          );
+          queue.persistentMessages.deleteAll(readyIds);
           this.scheduleExpiration(queue);
           return count;
         },
@@ -3803,7 +4055,7 @@ export class BrokerState {
           }
           queue.consumers.push(consumer);
           if (queue.singleActiveConsumer) {
-            if (clusterConsumerId !== undefined) {
+            if (clusterConsumerId !== undefined && queue.quorumGroupId !== undefined) {
               queue.activeConsumer = queue.quorumActiveConsumerId === clusterConsumerId ? consumer : undefined;
             } else if (queue.activeConsumer === undefined) {
               queue.activeConsumer = consumer;
@@ -3966,6 +4218,7 @@ export class BrokerState {
     message: BrokerMessage,
     streamPublisherSequence?: BrokerStreamPublisherSequence,
     traceContext?: BrokerTraceContext,
+    options: BrokerPublishOptions = {},
   ): Promise<BrokerPublishResult> {
     if (streamPublisherSequence !== undefined) {
       const streamQueue = this.queues.get(routingKey);
@@ -3987,10 +4240,11 @@ export class BrokerState {
     ) {
       await this.synchronizeClusterMetadata();
     }
-    await this.refreshClusteredQuorumQueues();
     const directReplyToRoutes = exchangeName === ""
       ? messageRoutingKeys(message, true).filter(isDirectReplyToRoute)
       : [];
+    let stored = false;
+    const replications: Array<Promise<ReplicationResult>> = [];
     const result = await this.transact(() => {
       const streamQueue = streamPublisherSequence === undefined ? undefined : this.queues.get(routingKey);
       const clusterStreamPublisher = streamPublisherSequence !== undefined
@@ -4000,6 +4254,8 @@ export class BrokerState {
           streamPublisherSequenceKey(streamPublisherSequence.reference, routingKey),
         )?.sequence;
         if (previousSequence !== undefined && streamPublisherSequence.publishingId <= previousSequence) {
+          // The first copy may still be on its way to the disk.
+          stored = true;
           return {
             apply: () => ({
               destinations: [routingKey],
@@ -4061,6 +4317,7 @@ export class BrokerState {
         ? streamPublisherSequence
         : undefined;
       const event = this.queueProjectionEvent(plan.projections, new Map(), acceptedPublisherSequence);
+      stored = event !== undefined;
       return {
         ...(event === undefined ? {} : { event }),
         apply: async () => {
@@ -4068,6 +4325,7 @@ export class BrokerState {
             plan.projections,
             new Map(),
             acceptedPublisherSequence,
+            replications,
           );
           if (
             acceptedPublisherSequence !== undefined
@@ -4092,14 +4350,27 @@ export class BrokerState {
           };
         },
       };
-    });
+    }, { waitForDisk: false });
+    const synced = stored ? this.journal?.sync() : undefined;
+    let { deduplicated, rejected } = result;
+    const persisted = replications.length === 0 && synced === undefined
+      ? undefined
+      : Promise.all([Promise.all(replications), synced]).then(([outcomes]) => {
+        deduplicated ||= outcomes.some((outcome) => outcome.deduplicated);
+        rejected ||= outcomes.some((outcome) => outcome.rejected);
+        return { rejected };
+      });
+    // Consumers may be served before the message is on disk. Whoever awaits this sees the failure.
+    persisted?.catch(() => undefined);
     if (exchangeName !== RABBITMQ_FIREHOSE_EXCHANGE) {
       await this.publishFirehoseEvent("publish", exchangeName, undefined, message, traceContext, result.queueNames);
     }
     for (const queueName of result.queueNames) {
       const queue = this.queues.get(queueName);
       if (queue !== undefined) {
-        await this.dispatch(queue);
+        // Replicated queues are served when this node applies the message.
+        if (isReplicated(queue)) await this.waitForPublishingRoom(queue);
+        else await this.dispatch(queue);
       }
     }
     for (const route of result.directReplyToRoutes) {
@@ -4117,10 +4388,14 @@ export class BrokerState {
         consumer.endDelivery();
       }
     }
+    if (options.deferPersistence !== true) await persisted;
     return {
       destinations: result.destinations,
-      rejected: result.rejected,
-      ...(streamPublisherSequence === undefined ? {} : { deduplicated: result.deduplicated }),
+      rejected,
+      ...(streamPublisherSequence === undefined || (options.deferPersistence === true && replications.length > 0)
+        ? {}
+        : { deduplicated }),
+      ...(options.deferPersistence === true && persisted !== undefined ? { persisted } : {}),
     };
   }
 
@@ -4198,7 +4473,8 @@ export class BrokerState {
         return undefined;
       }
       const removedIds = new Set(initialReadyRemovals.get(queueName) ?? []);
-      const enforcesLimits = queue.maxLength !== undefined || queue.maxLengthBytes !== undefined;
+      const enforcesLimits = !isReplicated(queue)
+        && (queue.maxLength !== undefined || queue.maxLengthBytes !== undefined);
       const hasInitialRemovals = removedIds.size > 0;
       const materialized = hasInitialRemovals;
       const messages = materialized
@@ -4318,7 +4594,7 @@ export class BrokerState {
         && publication.message.streamTimestampMs === undefined
         ? { ...publication.message, streamTimestampMs: enqueuedAt }
         : publication.message;
-      if (!projection.enforcesLimits) {
+      if (!projection.enforcesLimits && !projection.materialized) {
         projection.additions.push(publicationMessage);
         projection.readyCount += 1;
         projection.readyBytes += BigInt(publicationMessage.body.byteLength);
@@ -4326,14 +4602,14 @@ export class BrokerState {
         projection.lengthBytes += BigInt(publicationMessage.body.byteLength);
         continue;
       }
-      const exceedsAfterInsert = () => (
+      const exceedsAfterInsert = () => projection.enforcesLimits && (
         (queue.maxLength !== undefined && BigInt(projection.lengthCount) > queue.maxLength)
         || (
           queue.maxLengthBytes !== undefined
           && projection.lengthBytes > queue.maxLengthBytes
         )
       );
-      const exceedsIfInserted = (
+      const exceedsIfInserted = projection.enforcesLimits && (
         (queue.maxLength !== undefined && BigInt(projection.lengthCount + 1) > queue.maxLength)
         || (
           queue.maxLengthBytes !== undefined
@@ -4372,7 +4648,7 @@ export class BrokerState {
       while (exceedsAfterInsert()) {
         const head = projection.messages[0];
         const delayedIds = new Set(queue.delayedMessages.map((message) => message.id));
-        const delayedHead = queue.persistentMessages.find((message) => (
+        const delayedHead = delayedIds.size === 0 ? undefined : [...queue.persistentMessages].find((message) => (
           delayedIds.has(message.id) && !projection.removedIds.has(message.id)
         ));
         const dropDelayed = delayedHead !== undefined
@@ -4422,15 +4698,15 @@ export class BrokerState {
             message: encodeStoredMessage(message),
             timestampMs: message.streamTimestampMs ?? BigInt(Date.now()),
           })));
-          for (let index = 0; index < preview.steps.length; index += 1) {
-            const step = preview.steps[index]!;
+          for (let index = 0; index < preview.length; index += 1) {
+            const step = preview[index]!;
             events.push({
               type: "stream.append",
               queueName,
               message: step.entry.message,
               segmentStartOffset: step.entry.segmentStartOffset.toString(),
-              firstOffset: step.snapshot.firstOffset,
-              nextOffset: step.snapshot.nextOffset,
+              firstOffset: step.firstOffset.toString(),
+              nextOffset: step.nextOffset.toString(),
               evictedMessageIds: [...step.evictedMessageIds],
               evictedSegmentStartOffsets: step.evictedSegmentStartOffsets.map(String),
             });
@@ -4452,9 +4728,9 @@ export class BrokerState {
         }
         return { queueName, messages: [] };
       }
-      const removedPersistentIds = projection.materialized ? queue.persistentMessages
-        .filter((message) => projection.removedIds.has(message.id))
-        .map((message) => message.id) : [];
+      const removedPersistentIds = projection.materialized
+        ? [...projection.removedIds].filter((id) => queue.persistentMessages.has(id))
+        : [];
       if (removedPersistentIds.length > 0) {
         const queueSettlements = settlements.get(queueName) ?? new Set<string>();
         for (const id of removedPersistentIds) {
@@ -4504,7 +4780,7 @@ export class BrokerState {
           combinedPending.set(item.sourceMessageId, item);
         }
         const messages = pending.map((item) => {
-          const sourceMessage = queue.persistentMessages.find((message) => message.id === item.sourceMessageId);
+          const sourceMessage = queue.persistentMessages.get(item.sourceMessageId);
           if (sourceMessage === undefined) {
             throw new BrokerOperationError("Quorum dead-letter source message is missing", 541);
           }
@@ -4523,10 +4799,24 @@ export class BrokerState {
     projections: ReadonlyMap<string, QueueProjection>,
     additionalSettlements: ReadonlyMap<string, ReadonlySet<string>> = new Map(),
     publisherSequence?: BrokerStreamPublisherSequence,
+    replications?: Array<Promise<ReplicationResult>>,
   ): Promise<{ readonly deduplicated: boolean }> {
     let deduplicated = false;
     for (const projection of projections.values()) {
       const queue = projection.queue;
+      // Appending depends on nothing that is still on its way to the other nodes, so the next change
+      // need not wait for it.
+      if (replications !== undefined && isReplicated(queue) && !projection.materialized
+        && projection.removedIds.size === 0) {
+        const replication = queue.queueType === "stream"
+          ? this.applyStreamProjection(
+            projection,
+            publisherSequence?.stream === queue.name ? publisherSequence : undefined,
+          ).then((duplicate) => ({ deduplicated: duplicate, rejected: false }))
+          : this.applyQuorumProjection(projection).then((rejected) => ({ deduplicated: false, rejected }));
+        replications.push(this.trackPublish(queue, projection.additions, replication));
+        continue;
+      }
       if (queue.queueType === "stream") {
         if (publisherSequence?.stream === queue.name) {
           deduplicated = await this.applyStreamProjection(projection, publisherSequence) || deduplicated;
@@ -4536,58 +4826,49 @@ export class BrokerState {
         continue;
       }
       await this.applyQuorumProjection(projection);
+      if (queue.quorumStateMachine !== undefined) {
+        // The queue follows its state machine, which has applied the changes already.
+        this.notifyClusterQueue(queue);
+        continue;
+      }
       if (!projection.materialized) {
-        if (queue.quorumStateMachine === undefined) {
-          for (const message of projection.additions) {
-            insertQueueMessage(queue, message);
-            if (
-              queue.options.durable
-              && !queue.options.exclusive
-              && message.properties.deliveryMode === 2
-            ) {
-              queue.persistentMessages.push(message);
-            }
+        for (const message of projection.additions) {
+          insertQueueMessage(queue, message);
+          if (
+            queue.options.durable
+            && !queue.options.exclusive
+            && message.properties.deliveryMode === 2
+          ) {
+            queue.persistentMessages.set(message);
           }
         }
-        await this.notifyClusterQueue(queue);
         continue;
       }
       const finalIds = projection.materialized
         ? new Set(projection.messages.map((message) => message.id))
         : new Set<string>();
-      queue.messages.splice(0, queue.messages.length, ...projection.messages);
+      replaceContents(queue.messages, projection.messages);
       queue.readyBytes = projection.readyBytes;
       const removedPersistentIds = projection.materialized
         ? new Set([...projection.originalMessageIds].filter((id) => !finalIds.has(id)))
         : new Set<string>();
-      queue.persistentMessages.splice(
-        0,
-        queue.persistentMessages.length,
-        ...queue.persistentMessages.filter((message) => !removedPersistentIds.has(message.id)),
-      );
-      const persistentIds = new Set(queue.persistentMessages.map((message) => message.id));
+      queue.persistentMessages.deleteAll(removedPersistentIds);
       const newMessages = projection.messages.filter((message) => !projection.originalMessageIds.has(message.id));
       for (const message of newMessages) {
         if (
           queue.options.durable
           && !queue.options.exclusive
-          && (queue.queueType === "quorum" || message.properties.deliveryMode === 2)
-          && !persistentIds.has(message.id)
+          && message.properties.deliveryMode === 2
+          && !queue.persistentMessages.has(message.id)
         ) {
-          queue.persistentMessages.push(message);
-          persistentIds.add(message.id);
+          queue.persistentMessages.set(message);
         }
       }
-      await this.notifyClusterQueue(queue);
     }
     for (const [queueName, ids] of additionalSettlements) {
       const queue = this.queues.get(queueName);
       if (queue !== undefined && queue.queueType !== "stream" && ids.size > 0) {
-        queue.persistentMessages.splice(
-          0,
-          queue.persistentMessages.length,
-          ...queue.persistentMessages.filter((message) => !ids.has(message.id)),
-        );
+        queue.persistentMessages.deleteAll(ids);
       }
     }
     return { deduplicated };
@@ -4604,10 +4885,9 @@ export class BrokerState {
     const newMessages = projection.materialized
       ? projection.messages.filter((message) => !projection.originalMessageIds.has(message.id))
       : projection.additions;
-    let deduplicated = false;
-    for (const message of newMessages) {
+    const results = await inOrder(isReplicated(queue), newMessages, (message) => {
       const timestampMs = message.streamTimestampMs ?? BigInt(Date.now());
-      const result = await this.applyStreamQueueCommand(queue, {
+      return this.applyStreamQueueCommand(queue, {
         version: 1,
         type: "append",
         timestampMs: timestampMs.toString(),
@@ -4620,17 +4900,16 @@ export class BrokerState {
             },
           }),
         message: encodeStoredMessage(message),
-      }, false);
-      if (isRecord(result) && result.deduplicated === true) deduplicated = true;
-    }
-    await this.notifyClusterStream(queue);
-    return deduplicated;
+      });
+    });
+    return results.some((result) => isRecord(result) && result.deduplicated === true);
   }
 
-  private async applyQuorumProjection(projection: QueueProjection): Promise<void> {
+  /** Returns whether the queue was full and refused a message. */
+  private async applyQuorumProjection(projection: QueueProjection): Promise<boolean> {
     const stateMachine = projection.queue.quorumStateMachine;
     if (stateMachine === undefined) {
-      return;
+      return false;
     }
     const originalDelayedMessageIds = new Set(projection.queue.delayedMessages.map((message) => message.id));
     const removedIds = [...projection.removedIds].filter((messageId) => (
@@ -4646,13 +4925,110 @@ export class BrokerState {
     const newMessages = projection.materialized
       ? projection.messages.filter((message) => !projection.originalMessageIds.has(message.id))
       : projection.additions;
-    for (const message of newMessages) {
-      await this.applyQuorumQueueCommand(projection.queue, {
-        version: 1,
-        type: "publish",
-        message: encodeStoredMessage(message),
-      }, false);
+    const refusals = await inOrder(isReplicated(projection.queue), newMessages, (message) => (
+      this.publishToQuorumQueue(projection.queue, message)
+    ));
+    return refusals.includes(true);
+  }
+
+  /** Returns whether the queue was full and refused the message. */
+  private async publishToQuorumQueue(queue: QueueRecord, message: BrokerMessage): Promise<boolean> {
+    // The queue on this node may lag behind the others, so the members apply the limits.
+    const limited = isReplicated(queue)
+      && (queue.maxLength !== undefined || queue.maxLengthBytes !== undefined);
+    const deadLetters = findTableString(queue.options.arguments, "x-dead-letter-exchange") !== undefined;
+    const result = await this.applyQuorumQueueCommand(queue, {
+      version: 1,
+      type: "publish",
+      message: encodeStoredMessage(message),
+      ...(limited
+        ? {
+          limit: {
+            ...(queue.maxLength === undefined ? {} : { count: queue.maxLength.toString() }),
+            ...(queue.maxLengthBytes === undefined ? {} : { bytes: queue.maxLengthBytes.toString() }),
+            overflow: queue.overflow === "drop-head" ? "drop-head" as const : "reject-publish" as const,
+            ...(deadLetters && queue.overflow === "drop-head" ? { returnDropped: true } : {}),
+          },
+        }
+        : {}),
+    }, false);
+    if (!limited) return false;
+    if (result === null && queue.overflow !== "drop-head") {
+      throw new BrokerOperationError("The cluster received the message, but not whether the queue had room", 541);
     }
+    if (!isRecord(result)) return false;
+    if (result.rejected === true) {
+      if (deadLetters && queue.overflow === "reject-publish-dlx") this.deadLetterDropped(queue, [message]);
+      return true;
+    }
+    if (Array.isArray(result.dropped)) {
+      this.deadLetterDropped(queue, result.dropped.map((dropped) => decodeStoredMessage(dropped as StoredMessage)));
+    }
+    return false;
+  }
+
+  /** One batch at a time: what is dropped meanwhile goes together in the next one. */
+  private deadLetterDropped(queue: QueueRecord, messages: readonly BrokerMessage[]): void {
+    if (queue.droppedMessages !== undefined) {
+      queue.droppedMessages.push(...messages);
+      return;
+    }
+    const waiting = [...messages];
+    queue.droppedMessages = waiting;
+    const operation = (async () => {
+      try {
+        while (waiting.length > 0) {
+          const batch = waiting.splice(0).map((message) => ({ queueName: queue.name, message }));
+          for (const destination of await this.deadLetter(batch, "maxlen")) {
+            if (destination !== queue.name) await this.dispatchQueue(destination);
+          }
+        }
+      } catch (error) {
+        if (!this.stopped) this.reportError(error);
+      } finally {
+        delete queue.droppedMessages;
+      }
+    })();
+    this.runningSettlements.add(operation);
+    void operation.finally(() => this.runningSettlements.delete(operation));
+  }
+
+  /** Counts messages that a majority has not confirmed yet, so that publishers cannot run far ahead. */
+  private async trackPublish(
+    queue: QueueRecord,
+    messages: readonly BrokerMessage[],
+    replication: Promise<ReplicationResult>,
+  ): Promise<ReplicationResult> {
+    const unconfirmed = queue.unconfirmedPublishes ??= { count: 0, bytes: 0, waiters: [] };
+    const bytes = messages.reduce((total, message) => total + message.body.byteLength, 0);
+    unconfirmed.count += messages.length;
+    unconfirmed.bytes += bytes;
+    try {
+      const result = await replication;
+      this.notifyClusterQueue(queue);
+      if (!this.hasQuorumReplica(queue)) this.scheduleQueueDispatch(queue);
+      return result;
+    } catch (error) {
+      if (!this.stopped) this.reportError(error);
+      throw error;
+    } finally {
+      unconfirmed.count -= messages.length;
+      unconfirmed.bytes -= bytes;
+      if (unconfirmed.count <= MAX_UNCONFIRMED_PUBLISHES / 2
+        && unconfirmed.bytes <= MAX_UNCONFIRMED_PUBLISH_BYTES / 2) {
+        for (const resume of unconfirmed.waiters.splice(0)) resume();
+      }
+    }
+  }
+
+  private async waitForPublishingRoom(queue: QueueRecord): Promise<void> {
+    const unconfirmed = queue.unconfirmedPublishes;
+    if (unconfirmed === undefined || (
+      unconfirmed.count < MAX_UNCONFIRMED_PUBLISHES && unconfirmed.bytes < MAX_UNCONFIRMED_PUBLISH_BYTES
+    )) {
+      return;
+    }
+    await new Promise<void>((resume) => unconfirmed.waiters.push(resume));
   }
 
   validatePublish(exchangeName: string, message: BrokerMessage): bigint | undefined {
@@ -4669,7 +5045,25 @@ export class BrokerState {
       message: BrokerMessage;
       consumer?: BrokerConsumer | undefined;
     }[],
+    { waitForReplication = false }: { readonly waitForReplication?: boolean } = {},
   ): Promise<void> {
+    const local: Array<(typeof deliveries)[number]> = [];
+    const settlements = new Set<Promise<void>>();
+    for (const delivery of deliveries) {
+      const queue = this.queues.get(delivery.queueName);
+      if (queue?.quorumGroupId === undefined) {
+        local.push(delivery);
+        continue;
+      }
+      const { quorumDelivery } = delivery.message;
+      if (quorumDelivery === undefined) {
+        throw new BrokerOperationError("Quorum queue delivery is missing its settlement identifier", 541);
+      }
+      settlements.add(this.settleReplicatedDelivery(queue, quorumDelivery.consumerId, quorumDelivery.deliveryId));
+      delete delivery.message.quorumDelivery;
+    }
+    if (waitForReplication) await Promise.all(settlements);
+    if (local.length === 0) return;
     await this.transact(() => {
       const messagesByQueue = new Map<string, Set<string>>();
       const quorumDeliveries: Array<{ queueName: string; message: BrokerMessage }> = [];
@@ -4678,7 +5072,7 @@ export class BrokerState {
         readonly consumer: BrokerConsumer;
         readonly offset: bigint;
       }> = [];
-      for (const delivery of deliveries) {
+      for (const delivery of local) {
         const queue = this.queues.get(delivery.queueName);
         if (queue?.queueType === "stream") {
           if (delivery.consumer !== undefined && delivery.message.streamOffset !== undefined) {
@@ -4689,7 +5083,7 @@ export class BrokerState {
         if (queue?.quorumStateMachine !== undefined) {
           quorumDeliveries.push(delivery);
         }
-        if (queue?.persistentMessages.some((message) => message.id === delivery.message.id)) {
+        if (queue?.persistentMessages.has(delivery.message.id) === true) {
           const ids = messagesByQueue.get(delivery.queueName) ?? new Set<string>();
           ids.add(delivery.message.id);
           messagesByQueue.set(delivery.queueName, ids);
@@ -4698,7 +5092,7 @@ export class BrokerState {
       const queues = [...messagesByQueue].map(([queueName, ids]) => ({
         queueName,
         messageIds: [...ids],
-      })).filter((item) => this.queues.get(item.queueName)?.quorumGroupId === undefined);
+      }));
       const event = queues.length > 0 && this.journal !== undefined
         ? { type: "messages.settle" as const, queues }
         : undefined;
@@ -4712,16 +5106,12 @@ export class BrokerState {
           for (const [queueName, ids] of messagesByQueue) {
             const queue = this.queues.get(queueName);
             if (queue !== undefined) {
-              queue.persistentMessages.splice(
-                0,
-                queue.persistentMessages.length,
-                ...queue.persistentMessages.filter((message) => !ids.has(message.id)),
-              );
+              queue.persistentMessages.deleteAll(ids);
             }
           }
         },
       };
-    });
+    }, { waitForDisk: false });
   }
 
   private acknowledgeStreamDelivery(queue: QueueRecord, consumer: BrokerConsumer, offset: bigint): void {
@@ -4848,10 +5238,7 @@ export class BrokerState {
     if (item.message.quorumReadyAt === undefined) delete updated.quorumReadyAt;
     if (item.message.quorumDeferralToken === undefined) delete updated.quorumDeferralToken;
     delete updated.quorumDelivery;
-    const index = queue.persistentMessages.findIndex((message) => message.id === updated.id);
-    if (index !== -1) {
-      queue.persistentMessages[index] = updated;
-    }
+    if (queue.persistentMessages.has(updated.id)) queue.persistentMessages.set(updated);
     return updated;
   }
 
@@ -4903,7 +5290,7 @@ export class BrokerState {
         const removed = removedFromReady.get(source.name) ?? new Set<string>();
         removed.add(sourceMessage.id);
         removedFromReady.set(source.name, removed);
-        if (source.persistentMessages.some((message) => message.id === sourceMessage.id)) {
+        if (source.persistentMessages.has(sourceMessage.id)) {
           const ids = settlements.get(source.name) ?? new Set<string>();
           ids.add(sourceMessage.id);
           settlements.set(source.name, ids);
@@ -4995,7 +5382,7 @@ export class BrokerState {
           return routedQueues;
         },
       };
-    });
+    }, { waitForDisk: false });
     return destinations;
   }
 
@@ -5021,10 +5408,15 @@ export class BrokerState {
   }
 
   async markDelivered(queueName: string, message: BrokerMessage): Promise<void> {
+    if (this.queues.get(queueName)?.quorumGroupId !== undefined) {
+      // The members recorded this with the claim.
+      message.immediateDeliveryAllowed = false;
+      return;
+    }
     await this.transact(() => {
       const queue = this.queues.get(queueName);
       const isPersistent = queue?.queueType !== "stream"
-        && (queue?.persistentMessages.some((candidate) => candidate.id === message.id) ?? false);
+        && (queue?.persistentMessages.has(message.id) ?? false);
       const storedMessage = isPersistent && queue?.quorumStateMachine !== undefined
         ? encodeStoredMessage(message)
         : undefined;
@@ -5047,7 +5439,7 @@ export class BrokerState {
           }
         },
       };
-    });
+    }, { waitForDisk: false });
   }
 
   async requeue(
@@ -5101,7 +5493,7 @@ export class BrokerState {
           });
           const persistentMessages = queue.quorumGroupId === undefined
             ? returnedMessages.filter((message) => (
-              queue.persistentMessages.some((candidate) => candidate.id === message.id)
+              queue.persistentMessages.has(message.id)
             ))
             : [];
           const event = persistentMessages.length > 0 && this.journal !== undefined
@@ -5131,7 +5523,7 @@ export class BrokerState {
               return settlement.discarded;
             },
           };
-        });
+        }, { waitForDisk: false });
       if (discarded.length > 0) {
         const destinations = await this.deadLetter(
           discarded.map((message) => ({ queueName, message })),
@@ -5143,7 +5535,7 @@ export class BrokerState {
           }
         }
       }
-      await this.notifyClusterQueue(queue);
+      this.notifyClusterQueue(queue);
       await this.dispatch(queue);
       return;
     }
@@ -5208,10 +5600,17 @@ export class BrokerState {
     }
     queue.pumping = true;
     try {
+      const expiryDeadline = Date.now() + 1_000;
       while (true) {
-        const expired = expiredQueueMessages(queue);
+        const expired = this.hasQuorumReplica(queue) ? expiredQueueMessages(queue) : [];
         if (expired.length === 0) {
           break;
+        }
+        if (!(await this.isQuorumQueueLeader(queue))) {
+          // The leader is about to remove them.
+          if (Date.now() >= expiryDeadline) break;
+          await new Promise<void>((resolve) => setTimeout(resolve, 10));
+          continue;
         }
         const destinations = await this.deadLetter(
           expired.map((message) => ({ queueName: name, message })),
@@ -5241,13 +5640,13 @@ export class BrokerState {
       }
       return message === undefined
         ? {
-          messageCount: queue.messages.length + queue.delayedCount,
+          messageCount: queueMessageCount(queue),
           queueType: queue.queueType,
           consumerTimeoutMs,
         }
         : {
           message,
-          messageCount: queue.messages.length + queue.delayedCount,
+          messageCount: queueMessageCount(queue),
           queueType: queue.queueType,
           consumerTimeoutMs,
         };
@@ -5270,9 +5669,10 @@ export class BrokerState {
 
   async dispatchQueue(name: string): Promise<void> {
     const queue = this.queues.get(name);
-    if (queue !== undefined) {
-      await this.dispatch(queue);
-    }
+    if (queue === undefined) return;
+    // The next messages of a replicated queue come from its leader. The caller goes on meanwhile.
+    if (queue.quorumGroupId === undefined) await this.dispatch(queue);
+    else this.scheduleQueueDispatch(queue);
   }
 
   async claimQuorumDeferredMessages(
@@ -5315,14 +5715,15 @@ export class BrokerState {
     if (stateMachine === undefined) {
       return Promise.resolve(takeQueueHead(queue));
     }
+    if (queue.quorumGroupId !== undefined) {
+      return this.claimReplicatedMessages(queue, consumerId, 1).then(([message]) => message);
+    }
     return this.transact(() => {
       const head = queue.messages[0];
-      if (head === undefined && queue.delayedCount === 0 && queue.quorumGroupId === undefined) {
+      if (head === undefined && queue.delayedCount === 0) {
         return { apply: () => undefined };
       }
-      if (head !== undefined
-        && queue.quorumGroupId === undefined
-        && stateMachine.peekReadyMessageId() !== head.id) {
+      if (head !== undefined && stateMachine.peekReadyMessageId() !== head.id) {
         throw new BrokerOperationError("Quorum queue state does not match its ready message projection", 541);
       }
       return {
@@ -5331,31 +5732,63 @@ export class BrokerState {
             version: 1,
             type: "claim",
             consumerId,
-            ...(nodeId === undefined ? {} : { nodeId }),
             nowMs: BigInt(Date.now()).toString(),
           }));
           if (result === undefined) {
             return undefined;
           }
           if (head !== undefined
-            && queue.quorumGroupId === undefined
             && result.deferred !== true
             && result.messageId !== head.id) {
             throw new BrokerOperationError("Quorum queue state did not claim its ready message", 541);
           }
-          const message = decodeStoredMessage(result.message);
-          const claimedMessage: BrokerMessage = {
-            ...message,
-            properties: message.properties,
-            redelivered: result.redelivered,
-            deliveryAttempted: true,
-            quorumReturned: false,
-            quorumDelivery: { deliveryId: result.deliveryId, consumerId },
-          };
-          return claimedMessage;
+          return claimedQuorumMessage(result, consumerId);
         },
       };
+    }, { waitForDisk: false });
+  }
+
+  /** Takes up to `count` messages of a replicated queue for one consumer. */
+  private async claimReplicatedMessages(
+    queue: QueueRecord,
+    consumerId: string,
+    count: number,
+  ): Promise<BrokerMessage[]> {
+    // A replica may lag behind the leader. A consumer is served once the message arrives here too,
+    // but basic.get has to ask the leader, as does the single active consumer to take over.
+    if (queue.messages.length === 0
+      && queue.delayedCount === 0
+      && this.hasQuorumReplica(queue)
+      && !queue.singleActiveConsumer
+      && !consumerId.startsWith("basic.get:")) {
+      return [];
+    }
+    const nodeId = this.options.cluster?.nodeId;
+    const claims = await this.applyQuorumQueueCommand(queue, {
+      version: 1,
+      type: "claim",
+      consumerId,
+      ...(nodeId === undefined ? {} : { nodeId }),
+      nowMs: BigInt(Date.now()).toString(),
+      count,
     });
+    if (!Array.isArray(claims)) {
+      throw new BrokerOperationError("Quorum queue claim result is invalid", 541);
+    }
+    return claims.map((claim: unknown) => {
+      const result = readQuorumQueueClaim(claim);
+      if (result === undefined) throw new BrokerOperationError("Quorum queue claim result is invalid", 541);
+      return claimedQuorumMessage(result, consumerId);
+    });
+  }
+
+  /** The ready messages are shared among the consumers that can take some. */
+  private messagesToClaim(queue: QueueRecord, consumer: BrokerConsumer): number {
+    const consumers = queue.singleActiveConsumer ? 1 : queue.consumers.filter((candidate) => (
+      candidate.priority === consumer.priority && candidate.canReceive()
+    )).length;
+    const share = Math.ceil(readyMessageCount(queue) / Math.max(1, consumers));
+    return Math.max(1, Math.min(share, consumer.availableDeliveries?.() ?? 1, MAX_MESSAGES_PER_CLAIM));
   }
 
   private consumerDeliveryId(consumer: BrokerConsumer): string {
@@ -5454,7 +5887,7 @@ export class BrokerState {
           : new RabbitMqStreamQueueStateMachine(queueRuntimeOptions.stream),
         messages: [],
         readyBytes: 0n,
-        persistentMessages: [],
+        persistentMessages: new MessageIndex(),
         pendingDeadLetters: [],
         consumers: [],
         activeConsumer: undefined,
@@ -5506,7 +5939,7 @@ export class BrokerState {
           this.pendingQuorumRecovery.set(queue.name, recoveryMessages);
         }
         insertQueueMessage(queue, message);
-        queue.persistentMessages.push(message);
+        queue.persistentMessages.set(message);
         if (queue.quorumStateMachine !== undefined) {
           queue.quorumStateMachine.apply(encodeQuorumQueueCommand({
             version: 1,
@@ -5529,7 +5962,7 @@ export class BrokerState {
         if (streamOptions === undefined) {
           throw new BrokerOperationError("Restored stream queue has no stream options", 541);
         }
-        const entries = queue.persistentMessages.map((message) => {
+        const entries = [...queue.persistentMessages].map((message) => {
           if (message.streamOffset === undefined || message.streamTimestampMs === undefined) {
             throw new BrokerOperationError("Stored stream message is missing its offset metadata", 541);
           }
@@ -5613,6 +6046,7 @@ export class BrokerState {
         messages,
       }));
       await journal.append({ type: "messages.update", queues });
+      await journal.sync();
       this.pendingQuorumRecovery.clear();
     }
     const deliveryLimitExceeded = [...this.queues.values()].flatMap((queue) => (
@@ -5630,6 +6064,14 @@ export class BrokerState {
       this.scheduleDeadLetterWorker(queue);
       if (queue.queueExpiresAt === undefined && readQueueExpiration(queue.options.arguments) !== undefined) {
         await this.refreshQueueExpiration(queue);
+      } else if (
+        queue.queueExpiresAt !== undefined
+        && queue.queueExpiresAt <= BigInt(Date.now())
+        && queue.consumers.length === 0
+        && clusterGroupIdForQueue(queue) === undefined
+      ) {
+        // The queue ran out while the broker was down. Remove it before any client can use it.
+        await this.expireQueue(queue, queue.queueExpiresAt);
       } else {
         this.scheduleQueueExpiration(queue);
       }
@@ -5676,7 +6118,7 @@ export class BrokerState {
       if (journal.readStreamEntryMetadata !== undefined && journal.readStreamEntry !== undefined) {
         stateMachine.discardMessageBodies();
         queue.messages.length = 0;
-        queue.persistentMessages.length = 0;
+        queue.persistentMessages.clear();
         queue.readyBytes = 0n;
       }
       await journal.retainStreamSegments?.(
@@ -5751,49 +6193,63 @@ export class BrokerState {
     return this.createPersistentSnapshot();
   }
 
-  private transact<T>(
+  /**
+   * Runs a change after every change before it. The returned promise resolves once the
+   * change is on disk, or with `waitForDisk: false` as soon as it is applied.
+   */
+  private async transact<T>(
     prepare: () => { readonly event?: DurableJournalEvent; readonly apply: () => T | Promise<T> },
+    { waitForDisk = true }: { readonly waitForDisk?: boolean } = {},
   ): Promise<T> {
     const operation = this.durableMutationTail.then(async () => {
+      await this.checkpointJournalIfNeeded();
       const transaction = prepare();
       if (transaction.event !== undefined && this.journal !== undefined) {
         await this.journal.append(transaction.event);
       }
-      const result = await transaction.apply();
-      if (this.journal !== undefined) {
-        await this.journal.compactIfNeeded(await this.createPersistentSnapshot());
-      }
-      return result;
+      return transaction.apply();
     });
     this.durableMutationTail = operation.then(() => undefined, () => undefined);
-    return operation;
+    const result = await operation;
+    if (waitForDisk) await this.journal?.sync();
+    return result;
+  }
+
+  /** Runs between changes, when the state in memory holds exactly the events in the journal. */
+  private async checkpointJournalIfNeeded(): Promise<void> {
+    if (this.journal?.needsCheckpoint() !== true) return;
+    try {
+      await this.journal.checkpoint(await this.createPersistentSnapshot());
+    } catch (error) {
+      // The journal in use is untouched. If it can no longer be written, the change
+      // that follows is refused.
+      try {
+        this.onError(error instanceof Error ? error : new Error(String(error)));
+      } catch {
+        // Error reporting is isolated from journal maintenance.
+      }
+    }
+  }
+
+  /** Resolves when every change applied so far is on disk. */
+  async waitForPersistence(): Promise<void> {
+    await this.journal?.sync();
   }
 
   private scheduleExpiration(queue: QueueRecord, retryDelayMs?: number): void {
+    const expiresAt = queue.queueType === "quorum" ? queue.quorumNextExpiry : queue.messages[0]?.expiresAt;
     if (queue.expirationTimer !== undefined) {
+      if (retryDelayMs === undefined && queue.expirationTimerAt === expiresAt && !this.stopped) return;
       clearTimeout(queue.expirationTimer);
       queue.expirationTimer = undefined;
     }
-    if (this.stopped) {
+    if (this.stopped || !this.hasQuorumReplica(queue)) {
       return;
     }
-    const expiryCandidate = queue.queueType === "quorum"
-      ? [...queue.messages, ...queue.delayedMessages]
-        .filter((message) => !(
-          message.immediateDeliveryAllowed === true
-          && queue.consumers.some((consumer) => consumer.canReceive())
-        ))
-        .reduce<BrokerMessage | undefined>((earliest, message) => (
-          message.expiresAt !== undefined
-          && (earliest?.expiresAt === undefined || message.expiresAt < earliest.expiresAt)
-            ? message
-            : earliest
-        ), undefined)
-      : queue.messages[0];
-    if (expiryCandidate?.expiresAt === undefined) {
+    if (expiresAt === undefined) {
       return;
     }
-    const remaining = expiryCandidate.expiresAt - BigInt(Date.now());
+    const remaining = expiresAt - BigInt(Date.now());
     const delayMs = retryDelayMs ?? (
       remaining <= 0n
         ? 0
@@ -5815,6 +6271,7 @@ export class BrokerState {
     }, delayMs);
     timer.unref();
     queue.expirationTimer = timer;
+    queue.expirationTimerAt = expiresAt;
   }
 
   private async expireQueueHead(queueName: string): Promise<void> {
@@ -5823,6 +6280,15 @@ export class BrokerState {
       return;
     }
     if (queue.pumping) {
+      this.scheduleExpiration(queue, 10);
+      return;
+    }
+    if (!(await this.isQuorumQueueLeader(queue))) {
+      // Otherwise every replica would dead-letter the message. The next leader takes over if this one fails.
+      if (this.queues.get(queueName) === queue) this.scheduleExpiration(queue, 1_000);
+      return;
+    }
+    if (queue.pumping || this.queues.get(queueName) !== queue) {
       this.scheduleExpiration(queue, 10);
       return;
     }
@@ -5887,7 +6353,7 @@ export class BrokerState {
           && this.journal?.readStreamEntries !== undefined
           && this.journal.importStreamEntries !== undefined
           ? []
-          : queue.persistentMessages.map(encodeStoredMessage),
+          : [...queue.persistentMessages].map(encodeStoredMessage),
         ...(queue.pendingDeadLetters.length === 0
           ? {}
           : {
@@ -5995,7 +6461,7 @@ export class BrokerState {
           this.setQueueExpiration(queue, expiresAt);
         },
       };
-    });
+    }, { waitForDisk: false });
   }
 
   private scheduleQueueExpiration(queue: QueueRecord, retryDelayMs?: number): void {
@@ -6412,7 +6878,7 @@ export class BrokerState {
             && this.options.cluster !== undefined;
           if (globallyCoordinated) {
             const activeConsumerId = this.quorumGroups.has(queue.quorumGroupId as string)
-              ? queue.quorumStateMachine?.snapshot().activeConsumerId ?? undefined
+              ? queue.quorumStateMachine?.activeConsumer ?? undefined
               : queue.quorumActiveConsumerId;
             consumer = activeConsumerId === undefined
               ? undefined
@@ -6482,11 +6948,10 @@ export class BrokerState {
           queue.nextConsumerIndex = (consumerIndex + 1) % queue.consumers.length;
         }
         if (queue.queueType === "quorum") {
-          if (readQueueMessageTtl(queue.options.arguments) !== undefined) {
-            await this.refreshClusteredQuorumQueue(queue);
-          }
-          const expired = expiredQueueMessages(queue);
+          const expired = this.hasQuorumReplica(queue) ? expiredQueueMessages(queue) : [];
           if (expired.length > 0) {
+            // The leader removes them, and this queue is served again when that has happened.
+            if (!(await this.isQuorumQueueLeader(queue))) break;
             const destinations = await this.deadLetter(
               expired.map((message) => ({ queueName: queue.name, message })),
               "expired",
@@ -6500,7 +6965,7 @@ export class BrokerState {
           }
         }
         const nextMessage = queue.messages[0];
-        if (queue.queueType !== "stream"
+        if (queue.queueType === "classic"
           && nextMessage?.expiresAt !== undefined
           && nextMessage.expiresAt <= BigInt(Date.now())
           && !(nextMessage.immediateDeliveryAllowed === true && consumer.canReceive())) {
@@ -6515,12 +6980,23 @@ export class BrokerState {
           }
           continue;
         }
+        if (queue.quorumGroupId !== undefined) {
+          const messages = await this.claimReplicatedMessages(
+            queue,
+            this.quorumConsumerId(queue, consumer),
+            this.messagesToClaim(queue, consumer),
+          );
+          if (messages.length === 0) {
+            break;
+          }
+          await this.deliverReplicatedMessages(queue, consumer, messages);
+          continue;
+        }
         const message = queue.queueType === "stream"
           ? this.streamDeliveryMessage(queue, consumer, streamEntry)
           : queue.quorumStateMachine === undefined
             ? takeQueueHead(queue)
-            : await this.claimQueueHead(queue, this.quorumConsumerId(queue, consumer),
-            queue.quorumGroupId === undefined ? undefined : this.options.cluster?.nodeId);
+            : await this.claimQueueHead(queue, this.quorumConsumerId(queue, consumer));
         if (message === undefined) {
           break;
         }
@@ -6560,6 +7036,33 @@ export class BrokerState {
         this.scheduleQueueDispatch(queue);
       } else {
         queue.dispatchPending = false;
+      }
+    }
+  }
+
+  private async deliverReplicatedMessages(
+    queue: QueueRecord,
+    consumer: BrokerConsumer,
+    messages: readonly BrokerMessage[],
+  ): Promise<void> {
+    let delivered = 0;
+    try {
+      for (const message of messages) {
+        // The consumer may have gone while the messages were on their way.
+        if (!queue.consumers.includes(consumer) || !consumer.isConnected()) break;
+        message.immediateDeliveryAllowed = false;
+        consumer.beginDelivery();
+        try {
+          await this.publishFirehoseEvent("deliver", message.exchange, queue.name, message, consumer.traceContext);
+          await consumer.deliver(queue.name, message);
+          delivered += 1;
+        } finally {
+          consumer.endDelivery();
+        }
+      }
+    } finally {
+      if (delivered < messages.length && this.queues.get(queue.name) === queue) {
+        await this.requeue(queue.name, messages.slice(delivered), false);
       }
     }
   }
@@ -6694,7 +7197,78 @@ function queueMessageCount(queue: QueueRecord): number {
     const count = queue.streamStateMachine.nextOffset - queue.streamStateMachine.firstOffset;
     return Number(count > BigInt(Number.MAX_SAFE_INTEGER) ? BigInt(Number.MAX_SAFE_INTEGER) : count);
   }
-  return queue.messages.length + queue.delayedCount;
+  return queue.quorumCounts?.readyCount ?? queue.messages.length + queue.delayedCount;
+}
+
+/** How many messages of a classic or quorum queue can be delivered now. */
+export function readyMessageCount(queue: QueueRecord): number {
+  return queue.quorumCounts === undefined
+    ? queue.messages.length
+    : queue.quorumCounts.readyCount - queue.quorumCounts.delayedCount;
+}
+
+/** Whether other nodes of the cluster keep copies of the queue. */
+function isReplicated(queue: QueueRecord): boolean {
+  return queue.quorumGroupId !== undefined || queue.streamGroupId !== undefined;
+}
+
+/** Runs one operation per item, all at once or one after the other. They always start in order. */
+async function inOrder<Item, Result>(
+  atOnce: boolean,
+  items: readonly Item[],
+  operation: (item: Item) => Promise<Result>,
+): Promise<Result[]> {
+  if (atOnce) return Promise.all(items.map(operation));
+  const results: Result[] = [];
+  for (const item of items) results.push(await operation(item));
+  return results;
+}
+
+function claimedQuorumMessage(
+  claim: Exclude<ReturnType<typeof readQuorumQueueClaim>, undefined>,
+  consumerId: string,
+): BrokerMessage {
+  return {
+    ...decodeStoredMessage(claim.message),
+    redelivered: claim.redelivered,
+    deliveryAttempted: true,
+    quorumReturned: false,
+    quorumDelivery: { deliveryId: claim.deliveryId, consumerId },
+  };
+}
+
+/** Commands of which only the success matters to the caller. */
+const QUORUM_COMMANDS_WITHOUT_RESULT: ReadonlySet<string> = new Set([
+  "publish", "barrier", "consumer.register", "consumer.unregister", "consumer.resetNode", "defer.claim",
+  "defer.release", "promote", "recover", "discard", "dead-letter.begin", "dead-letter.confirm",
+]);
+
+function isRepeatedCommand(value: RabbitMqRaftAppliedValue | undefined): boolean {
+  return isRecord(value) && value.repeated === true;
+}
+
+function isQuorumQueueRead(type: Parameters<typeof encodeQuorumQueueCommand>[0]["type"]): boolean {
+  return type === "inspect" || type === "barrier";
+}
+
+function quorumQueueCounts(stateMachine: QuorumQueueStateMachine): QuorumQueueCounts {
+  return {
+    readyCount: stateMachine.readyCount,
+    delayedCount: stateMachine.delayedCount,
+    unacknowledgedCount: stateMachine.unacknowledgedCount,
+    activeConsumerId: stateMachine.activeConsumer ?? null,
+  };
+}
+
+function readQuorumQueueCounts(value: unknown): QuorumQueueCounts {
+  if (!isRecord(value)
+    || ![value.readyCount, value.delayedCount, value.unacknowledgedCount].every((count) => (
+      Number.isSafeInteger(count) && (count as number) >= 0
+    ))
+    || (value.activeConsumerId !== null && typeof value.activeConsumerId !== "string")) {
+    throw new BrokerOperationError("Cluster quorum queue counts are invalid", 541);
+  }
+  return value as unknown as QuorumQueueCounts;
 }
 
 function highestPriorityConsumer(consumers: readonly BrokerConsumer[]): BrokerConsumer | undefined {
@@ -8034,9 +8608,7 @@ function insertQuorumMessage(
     messages.splice(atFront ? 0 : firstReadyIndex, 0, message);
     return;
   }
-  const readyMessages = messages.slice(firstReadyIndex);
-  insertMessageInList(readyMessages, maxPriority, message, atFront, 4);
-  messages.splice(firstReadyIndex, messages.length - firstReadyIndex, ...readyMessages);
+  insertMessageInList(messages, maxPriority, message, atFront, 4, firstReadyIndex);
 }
 
 function insertMessageInList(
@@ -8045,10 +8617,11 @@ function insertMessageInList(
   message: BrokerMessage,
   atFront = false,
   defaultPriority = 0,
+  firstIndex = 0,
 ): void {
   if (maxPriority === undefined) {
     if (atFront) {
-      messages.unshift(message);
+      messages.splice(firstIndex, 0, message);
     } else {
       messages.push(message);
     }
@@ -8056,7 +8629,7 @@ function insertMessageInList(
   }
 
   const priority = effectiveMessagePriority(message, maxPriority, defaultPriority);
-  let lower = 0;
+  let lower = firstIndex;
   let upper = messages.length;
   while (lower < upper) {
     const index = Math.floor((lower + upper) / 2);
@@ -8087,7 +8660,21 @@ function effectiveMessagePriority(message: BrokerMessage, maxPriority: number, d
   return Math.min(message.properties.priority ?? defaultPriority, maxPriority);
 }
 
+function earliestExpiry(queue: QueueRecord): bigint | undefined {
+  let earliest: bigint | undefined;
+  for (const messages of [queue.messages, queue.delayedMessages]) {
+    for (const { expiresAt } of messages) {
+      if (expiresAt !== undefined && (earliest === undefined || expiresAt < earliest)) earliest = expiresAt;
+    }
+  }
+  return earliest;
+}
+
 function expiredQueueMessages(queue: QueueRecord, now = BigInt(Date.now())): BrokerMessage[] {
+  if (queue.queueType === "quorum") {
+    if (queue.quorumNextExpiry === undefined || queue.quorumNextExpiry > now) return [];
+    queue.quorumNextExpiry = earliestExpiry(queue);
+  }
   const candidates = queue.queueType === "quorum"
     ? [...queue.messages, ...queue.delayedMessages]
     : queue.messages.slice(0, 1);
@@ -8362,59 +8949,6 @@ function readQuorumQueueSnapshot(value: unknown): ReturnType<QuorumQueueStateMac
   };
 }
 
-function readRabbitMqStreamSnapshot(value: unknown): RabbitMqStreamQueueSnapshot {
-  if (
-    !isRecord(value)
-    || typeof value.firstOffset !== "string"
-    || !/^\d+$/.test(value.firstOffset)
-    || typeof value.nextOffset !== "string"
-    || !/^\d+$/.test(value.nextOffset)
-    || !Array.isArray(value.entries)
-    || (value.publisherSequences !== undefined && !Array.isArray(value.publisherSequences))
-  ) {
-    throw new BrokerOperationError("Cluster stream snapshot is invalid", 541);
-  }
-  const entries = value.entries.map((entry) => {
-    if (
-      !isRecord(entry)
-      || typeof entry.offset !== "string"
-      || !/^\d+$/.test(entry.offset)
-      || typeof entry.timestampMs !== "string"
-      || !/^\d+$/.test(entry.timestampMs)
-      || !isRecord(entry.message)
-    ) {
-      throw new BrokerOperationError("Cluster stream snapshot contains an invalid entry", 541);
-    }
-    return {
-      offset: entry.offset,
-      timestampMs: entry.timestampMs,
-      message: readStoredMessageResult(entry.message),
-    };
-  });
-  const publisherSequences = (value.publisherSequences ?? []).map((publisherSequence) => {
-    if (
-      !isRecord(publisherSequence)
-      || typeof publisherSequence.reference !== "string"
-      || Buffer.byteLength(publisherSequence.reference, "utf8") > 256
-      || typeof publisherSequence.publishingId !== "string"
-      || !/^\d+$/.test(publisherSequence.publishingId)
-      || BigInt(publisherSequence.publishingId) > 0xffff_ffff_ffff_ffffn
-    ) {
-      throw new BrokerOperationError("Cluster stream snapshot contains an invalid publisher sequence", 541);
-    }
-    return {
-      reference: publisherSequence.reference,
-      publishingId: publisherSequence.publishingId,
-    };
-  });
-  return {
-    firstOffset: value.firstOffset,
-    nextOffset: value.nextOffset,
-    ...(publisherSequences.length === 0 ? {} : { publisherSequences }),
-    entries,
-  };
-}
-
 function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
 }
@@ -8457,23 +8991,6 @@ function readAmqp10SoleConnectionClaimResult(
     ...(owner === undefined ? {} : { owner }),
     ...(previousOwner === undefined ? {} : { previousOwner }),
   };
-}
-
-function isTransientQuorumForwardError(error: unknown): boolean {
-  if (error instanceof RabbitMqRaftNotLeaderError) {
-    return true;
-  }
-  if (error instanceof RabbitMqRaftGroupUnavailableError) {
-    return true;
-  }
-  if (!(error instanceof Error)) {
-    return false;
-  }
-  if (error.message.includes("timed out") || error.message.includes("closed the request")) {
-    return true;
-  }
-  return isRecord(error) && typeof error.code === "string"
-    && ["ECONNREFUSED", "ECONNRESET", "EPIPE", "ETIMEDOUT", "ENETUNREACH", "EHOSTUNREACH"].includes(error.code);
 }
 
 function isSafeToRetryQuorumMember(error: unknown): boolean {
@@ -8687,4 +9204,54 @@ function matchesHeaders(binding: AmqpFieldTable, messageHeaders: AmqpFieldTable)
       && JSON.stringify(normalizeValue(actual)) === JSON.stringify(normalizeValue(expected));
   }).length;
   return matchMode === "any" ? matching > 0 : matching === required.length;
+}
+
+/** Replaces the elements of an array. Unlike `splice` with a spread it has no length limit. */
+function replaceContents<T>(target: T[], source: readonly T[]): void {
+  const values = [...source];
+  target.length = values.length;
+  for (let index = 0; index < values.length; index += 1) target[index] = values[index]!;
+}
+
+/** Messages in the order they were added, with direct access by message ID. */
+class MessageIndex implements Iterable<BrokerMessage> {
+  private readonly messages = new Map<string, BrokerMessage>();
+
+  get length(): number {
+    return this.messages.size;
+  }
+
+  has(id: string): boolean {
+    return this.messages.has(id);
+  }
+
+  get(id: string): BrokerMessage | undefined {
+    return this.messages.get(id);
+  }
+
+  /** Adds a message at the end, or replaces the message with the same ID in its place. */
+  set(message: BrokerMessage): void {
+    this.messages.set(message.id, message);
+  }
+
+  delete(id: string): void {
+    this.messages.delete(id);
+  }
+
+  deleteAll(ids: Iterable<string>): void {
+    for (const id of ids) this.messages.delete(id);
+  }
+
+  clear(): void {
+    this.messages.clear();
+  }
+
+  replace(messages: Iterable<BrokerMessage>): void {
+    this.messages.clear();
+    for (const message of messages) this.messages.set(message.id, message);
+  }
+
+  [Symbol.iterator](): IterableIterator<BrokerMessage> {
+    return this.messages.values();
+  }
 }

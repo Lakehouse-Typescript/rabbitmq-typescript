@@ -71,8 +71,9 @@ deletion removes their consumer, after any delivery already in flight completes.
 flow follows RabbitMQ 4.4.2 method responses, acknowledging `active=true` and returning
 `NOT_IMPLEMENTED` for `active=false`. Channel transactions batch message publishes and
 acknowledgements or rejections until commit,
-and rollback clears the staged work. Each transaction can contain up to 10,000
-uncommitted publishes. Published `user-id` properties are validated against the
+and rollback clears the staged work. `tx.commit-ok` is sent once the messages are stored,
+and the commit fails with `PRECONDITION_FAILED` when a full queue rejects one of them. Each
+transaction can contain up to 10,000 uncommitted publishes. Published `user-id` properties are validated against the
 authenticated username. When `permissions` is provided, entries are keyed by username
 and virtual host, with RabbitMQ-style `configure`, `write`, and `read`
 regular-expression patterns. Omitting the option preserves the existing access behavior
@@ -277,8 +278,19 @@ dead-letter consumers makes this delivery behavior straightforward to accommodat
 the [RabbitMQ quorum queue documentation](https://www.rabbitmq.com/docs/quorum-queues)
 for the strategy's guarantees and configuration.
 
+## Durability
+
 The data directory is locked while the broker is open and the journal is compacted into
 a checkpoint when the broker closes.
+
+The broker sends a publisher confirm for a persistent message after the message is synced to
+disk. Messages that arrive during a sync share the next one, so publishers that keep several
+messages unconfirmed get a much higher throughput than those that wait for each confirm.
+Consumers can receive a message before its sync has finished. Closing a channel or connection
+also waits for the disk, so everything a client did before a clean close survives a crash.
+
+When the disk refuses a write, the broker rejects the affected messages and writes its whole
+state to a new journal file as soon as the disk accepts it.
 
 ## Clustered quorum queues
 
@@ -312,6 +324,21 @@ const server = createRabbitMqServer({
 
 await server.listen();
 ```
+
+Run the same broker version on every member: the peer protocol has no compatibility between
+versions. A starting node waits for a majority of the members before `listen()` resolves, so
+the nodes can start in any order. `cluster.startTimeoutMs` limits the wait, which is five
+minutes by default.
+
+A message in a clustered queue is confirmed when a majority of the queue's members has synced
+it to disk. If the leader fails, the other nodes send the messages that were not confirmed yet
+to the next leader, where each one is stored once. The queue's members apply
+`x-max-length` and `x-max-length-bytes` themselves, so the limits also hold when several nodes
+publish at the same time.
+
+The Raft log of a clustered queue or stream is not compacted. Its files, and the time a node
+needs to start, grow with every message that the queue has ever carried, also after the
+messages were acknowledged. Deleting the queue removes its log.
 
 Use the same member addresses on each server and give each node its own data directory
 and certificate. Set `x-quorum-initial-group-size` on a queue to choose how many

@@ -18,14 +18,21 @@ import {
   type RaftSnapshot,
   type RaftStatus,
   type RaftTransport,
-  type WaitForCommitOptions,
 } from "@distributed-cordis/raft-logic";
 import { RabbitMqRaftGroupError } from '../error-definitions.js';
 import type { RabbitMqAmqp10SoleConnectionProbe } from "./amqp10-sole-connection.js";
+import { RaftFrameReader, RaftPeerConnection, acknowledgeRaftFrames, encodeRaftFrame } from "./raft-peer-connection.js";
 
 
-const RAFT_PROTOCOL_VERSION = 1;
-const DEFAULT_MAX_FRAME_BYTES = 1024 * 1024;
+const RAFT_PROTOCOL_VERSION = 2;
+const DEFAULT_MAX_FRAME_BYTES = 64 * 1024 * 1024;
+const SIGNATURE_BYTES = 32;
+const MAX_PROPOSALS_PER_WRITE = 1_024;
+const MAX_EARLY_CANDIDACIES = 40;
+/** How many of the latest request IDs every member remembers to recognize repeated commands. */
+const REMEMBERED_REQUESTS = 4_096;
+const LEADERSHIP_LOST_MESSAGE = "Raft leadership was lost before the command was applied";
+const MAX_PROPOSAL_BYTES_PER_WRITE = 1024 * 1024;
 const DEFAULT_ELECTION_TICK = 10;
 const DEFAULT_HEARTBEAT_TICK = 1;
 const DEFAULT_TICK_INTERVAL_MS = 100;
@@ -124,9 +131,17 @@ export interface RabbitMqRaftGroupOptions {
   readonly groupId: string;
   readonly members?: readonly string[];
   readonly allowJoiningNode?: boolean;
+  /** The member that stands for election as soon as the group starts. The first one by default. */
+  readonly firstCandidate?: string;
   readonly onApply: (
     command: Buffer,
-    metadata: { readonly index: number; readonly term: number; readonly replayed?: boolean },
+    metadata: {
+      readonly index: number;
+      readonly term: number;
+      readonly replayed?: boolean;
+      /** Set when a caller on this node, or one it answers for, waits for the returned value. */
+      readonly awaited?: boolean;
+    },
   ) => void | RabbitMqRaftAppliedValue | Promise<void | RabbitMqRaftAppliedValue>;
   readonly electionTick?: number;
   readonly heartbeatTick?: number;
@@ -134,6 +149,11 @@ export interface RabbitMqRaftGroupOptions {
 }
 
 export interface RabbitMqRaftProposalOptions {
+  /**
+   * Identifies the command (see `createRabbitMqRaftRequestId`). The members apply it once, even if
+   * it is proposed again because the answer got lost.
+   */
+  readonly requestId?: string;
   readonly timeoutMs?: number;
   readonly abortSignal?: AbortSignal;
   readonly membership?: "voter" | "promotable";
@@ -157,6 +177,9 @@ interface ClientEnvelope {
   readonly requestId: string;
   readonly command: { readonly encoding: "utf8" | "base64"; readonly data: string };
   readonly timeoutMs: number;
+  readonly proposalId?: string;
+  /** The sender takes the value from its own replica. */
+  readonly omitValue?: boolean;
 }
 
 interface SoleConnectionProbeEnvelope {
@@ -305,6 +328,24 @@ interface FailureEnvelope {
   readonly leaderId?: string;
 }
 
+interface RequestFailedEnvelope {
+  readonly version: typeof RAFT_PROTOCOL_VERSION;
+  readonly clusterId: string;
+  readonly from: string;
+  readonly kind: "request-failed";
+  readonly requestId: string;
+  readonly message: string;
+}
+
+type RequestEnvelope =
+  | ClientEnvelope
+  | SoleConnectionProbeEnvelope
+  | SoleConnectionCloseEnvelope
+  | ManagementSnapshotRequestEnvelope
+  | QuorumReplicaPrepareRequestEnvelope
+  | MembershipChangeRequestEnvelope
+  | StreamConnectionCloseRequestEnvelope;
+
 type ClusterEnvelope =
   | RaftEnvelope
   | ClientEnvelope
@@ -321,14 +362,35 @@ type ClusterEnvelope =
   | MembershipChangeRequestEnvelope
   | MembershipChangeResponseEnvelope
   | StreamConnectionCloseRequestEnvelope
-  | StreamConnectionCloseResponseEnvelope;
+  | StreamConnectionCloseResponseEnvelope
+  | RequestFailedEnvelope;
 
-interface SignedEnvelope {
-  readonly payload: ClusterEnvelope;
-  readonly signature: string;
+interface PendingProposal {
+  readonly requestId: string;
+  readonly promise: Promise<RabbitMqRaftProposalResult>;
+  /** Whether the caller can propose the command again when this member stops being the leader. */
+  readonly repeatable: boolean;
+  readonly command: Buffer;
+  readonly resolve: (result: RabbitMqRaftProposalResult) => void;
+  readonly reject: (error: Error) => void;
 }
 
 export { RabbitMqRaftGroupError } from '../error-definitions.js';
+
+/** What `propose` returns for a command that the group had applied before under the same request ID. */
+export const RABBITMQ_RAFT_REPEATED_COMMAND = { repeated: true } as const;
+
+export function createRabbitMqRaftRequestId(): string {
+  return randomUUID().replaceAll("-", "");
+}
+
+/** The leader changed. The command may still be applied, or not. */
+export class RabbitMqRaftLeadershipLostError extends RabbitMqRaftGroupError {
+  constructor() {
+    super(LEADERSHIP_LOST_MESSAGE);
+    this.name = "RabbitMqRaftLeadershipLostError";
+  }
+}
 
 export class RabbitMqRaftNotLeaderError extends RabbitMqRaftGroupError {
   constructor(readonly leaderId: string | undefined) {
@@ -359,6 +421,7 @@ export class RabbitMqRaftNode {
   private readonly groups = new Map<string, RabbitMqRaftGroup>();
   private readonly groupStarts = new Set<Promise<void>>();
   private readonly sockets = new Set<TLSSocket>();
+  private readonly peerConnections = new Map<string, RaftPeerConnection<ClusterEnvelope>>();
   private readonly pendingConnections = new Set<Socket>();
   private listener: ReturnType<typeof createTlsServer> | undefined;
   private started = false;
@@ -523,44 +586,40 @@ export class RabbitMqRaftNode {
     };
   }
 
-  async sendRaftMessages(groupId: string, messages: unknown[]): Promise<void> {
+  /**
+   * Hands messages to the connections of their receivers without waiting for delivery: Raft
+   * repeats what gets lost, and one unreachable member must not hold up the others.
+   */
+  sendRaftMessages(groupId: string, messages: unknown[]): void {
     if (this.closing || this.closed) {
       return;
     }
-    const group = this.groups.get(groupId);
-    if (group === undefined) {
+    if (!this.groups.has(groupId)) {
       throw new RabbitMqRaftGroupError("Raft group is not available on the local node");
     }
-    const groups = new Map<string, unknown[]>();
     for (const message of messages) {
       const destination = readMessageDestination(message);
       if (destination === undefined || destination === this.raftIdForMember(this.nodeId)) {
         continue;
       }
       const memberId = this.memberForRaftId(destination);
-      if (memberId === undefined) {
+      const member = memberId === undefined ? undefined : this.membersById.get(memberId);
+      if (member === undefined) {
         throw new RabbitMqRaftGroupError("Raft message refers to an unknown cluster member");
       }
-      const batch = groups.get(memberId) ?? [];
-      batch.push(message);
-      groups.set(memberId, batch);
-    }
-    await Promise.all([...groups].map(async ([memberId, batch]) => {
       try {
-        await this.sendOneWay(memberId, {
+        this.peerConnection(member).send(this.encodeEnvelope({
           version: RAFT_PROTOCOL_VERSION,
           clusterId: this.clusterId,
           groupId,
           from: this.nodeId,
           kind: "raft",
-          messages: batch,
-        });
+          messages: [message],
+        }));
       } catch (error) {
-        if (!this.closing && isNonTransientNetworkError(error)) {
-          this.reportError(toError(error));
-        }
+        this.reportError(toError(error));
       }
-    }));
+    }
   }
 
   async forwardToLeader(
@@ -578,7 +637,7 @@ export class RabbitMqRaftNode {
       if (group === undefined) {
         throw new RabbitMqRaftGroupError("Raft group is not available on the local node");
       }
-      return group.handleClientRequest(data, options.timeoutMs ?? DEFAULT_PROPOSAL_TIMEOUT_MS);
+      return group.handleClientRequest(data, options.timeoutMs ?? DEFAULT_PROPOSAL_TIMEOUT_MS, options.requestId);
     }
     const group = this.groups.get(groupId);
     if (group !== undefined && !group.memberIds.includes(leaderId)) {
@@ -599,6 +658,8 @@ export class RabbitMqRaftNode {
       requestId,
       command: encodeProposalData(data),
       timeoutMs,
+      ...(options.requestId === undefined ? {} : { proposalId: options.requestId }),
+      ...(options.requestId !== undefined && group !== undefined ? { omitValue: true } : {}),
     };
     const reply = await this.requestMember(member, envelope, timeoutMs + 1000, options.abortSignal);
     if (reply.kind !== "response" || reply.requestId !== requestId || reply.from !== leaderId) {
@@ -902,6 +963,10 @@ export class RabbitMqRaftNode {
         listener.close((error) => error === undefined ? resolveClose() : rejectClose(error));
       })
       : undefined;
+    for (const connection of this.peerConnections.values()) {
+      connection.close();
+    }
+    this.peerConnections.clear();
     for (const socket of this.sockets) {
       socket.destroy();
     }
@@ -927,66 +992,84 @@ export class RabbitMqRaftNode {
       socket.destroy();
       return;
     }
-    let buffer = Buffer.alloc(0);
-    let frameReceived = false;
-    socket.on("data", (chunk: Buffer | string) => {
-      if (frameReceived) {
-        socket.destroy();
-        return;
-      }
-      buffer = Buffer.concat([buffer, Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)]);
-      if (buffer.byteLength < 4) {
-        return;
-      }
-      const frameLength = buffer.readUInt32BE(0);
-      if (frameLength === 0 || frameLength > this.maxFrameBytes) {
-        socket.destroy();
-        return;
-      }
-      if (buffer.byteLength < frameLength + 4) {
-        return;
-      }
-      if (buffer.byteLength !== frameLength + 4) {
-        socket.destroy();
-        return;
-      }
-      frameReceived = true;
-      void this.handleFrame(socket, buffer.subarray(4)).catch((error: unknown) => {
+    const reader = new RaftFrameReader(this.maxFrameBytes);
+    const acknowledge = acknowledgeRaftFrames(socket);
+    socket.on("data", (chunk: Buffer) => {
+      try {
+        for (const frame of reader.read(chunk)) {
+          if (frame.byteLength > 0) this.receiveFrame(socket, frame);
+        }
+        acknowledge();
+      } catch (error) {
+        // What follows cannot be trusted either once a frame is malformed or not signed.
         this.reportError(toError(error));
         socket.destroy();
-      });
+      }
     });
     socket.setTimeout(60_000, () => socket.destroy());
   }
 
-  private async handleFrame(socket: TLSSocket, bytes: Buffer): Promise<void> {
+  /**
+   * Starts to handle a frame. Frames are taken in the order in which they arrive, but one
+   * that waits, such as a proposal, does not hold up those behind it.
+   */
+  private receiveFrame(socket: TLSSocket, bytes: Buffer): void {
     if (this.closing || this.closed) {
       socket.destroy();
       return;
     }
     const envelope = this.decodeEnvelope(bytes);
+    if (envelope.kind === "raft") {
+      for (const message of envelope.messages) {
+        const origin = readMessageOrigin(message);
+        if (origin !== undefined && this.memberForRaftId(origin) !== envelope.from) {
+          throw new RabbitMqRaftGroupError("Raft message origin does not match its authenticated peer");
+        }
+      }
+    }
+    void this.handleEnvelope(socket, envelope).catch((error: unknown) => {
+      if (this.closing || this.closed) return;
+      this.reportError(toError(error));
+      if ("requestId" in envelope) {
+        this.answer(socket, {
+          version: RAFT_PROTOCOL_VERSION,
+          clusterId: this.clusterId,
+          from: this.nodeId,
+          kind: "request-failed",
+          requestId: envelope.requestId,
+          message: toError(error).message,
+        });
+      }
+    });
+  }
+
+  private answer(socket: TLSSocket, envelope: ClusterEnvelope): void {
+    if (!socket.destroyed) socket.write(this.encodeEnvelope(envelope));
+  }
+
+  private async handleEnvelope(socket: TLSSocket, envelope: ClusterEnvelope): Promise<void> {
     if (envelope.kind === "sole-connection-probe") {
       const active = this.options.onSoleConnectionProbe?.(envelope.probe) ?? false;
-      socket.end(this.encodeEnvelope({
+      this.answer(socket, {
         version: RAFT_PROTOCOL_VERSION,
         clusterId: this.clusterId,
         from: this.nodeId,
         kind: "sole-connection-probe-response",
         requestId: envelope.requestId,
         active,
-      }));
+      });
       return;
     }
     if (envelope.kind === "sole-connection-close") {
       const closed = await this.options.onSoleConnectionClose?.(envelope.probe) ?? false;
-      socket.end(this.encodeEnvelope({
+      this.answer(socket, {
         version: RAFT_PROTOCOL_VERSION,
         clusterId: this.clusterId,
         from: this.nodeId,
         kind: "sole-connection-close-response",
         requestId: envelope.requestId,
         closed,
-      }));
+      });
       return;
     }
     if (envelope.kind === "management-snapshot-request") {
@@ -996,14 +1079,14 @@ export class RabbitMqRaftNode {
       if (!isRabbitMqRaftAppliedValue(snapshot)) {
         throw new RabbitMqRaftGroupError("Local management snapshot is not JSON-compatible");
       }
-      socket.end(this.encodeEnvelope({
+      this.answer(socket, {
         version: RAFT_PROTOCOL_VERSION,
         clusterId: this.clusterId,
         from: this.nodeId,
         kind: "management-snapshot-response",
         requestId: envelope.requestId,
         snapshot,
-      }));
+      });
       return;
     }
     if (envelope.kind === "quorum-replica-prepare-request") {
@@ -1019,7 +1102,7 @@ export class RabbitMqRaftNode {
       } catch (error) {
         message = error instanceof Error ? error.message : String(error);
       }
-      socket.end(this.encodeEnvelope({
+      this.answer(socket, {
         version: RAFT_PROTOCOL_VERSION,
         clusterId: this.clusterId,
         from: this.nodeId,
@@ -1027,7 +1110,7 @@ export class RabbitMqRaftNode {
         requestId: envelope.requestId,
         prepared,
         ...(message === undefined ? {} : { message }),
-      }));
+      });
       return;
     }
     if (envelope.kind === "membership-change-request") {
@@ -1077,37 +1160,24 @@ export class RabbitMqRaftNode {
           message: error instanceof Error ? error.message : String(error),
         };
       }
-      socket.end(this.encodeEnvelope(response));
+      this.answer(socket, response);
       return;
     }
     if (envelope.kind === "stream-connection-close") {
       const closed = await this.options.onStreamConnectionClose?.(envelope.virtualHost, envelope.connectionName) ?? false;
-      socket.end(this.encodeEnvelope({
+      this.answer(socket, {
         version: RAFT_PROTOCOL_VERSION,
         clusterId: this.clusterId,
         from: this.nodeId,
         kind: "stream-connection-close-response",
         requestId: envelope.requestId,
         closed,
-      }));
+      });
       return;
     }
     if (envelope.kind === "raft") {
       const group = this.groups.get(envelope.groupId);
-      if (group === undefined) {
-        socket.end();
-        return;
-      }
-      for (const message of envelope.messages) {
-        const origin = readMessageOrigin(message);
-        if (origin !== undefined && (
-          this.memberForRaftId(origin) !== envelope.from
-        )) {
-          throw new RabbitMqRaftGroupError("Raft message origin does not match its authenticated peer");
-        }
-      }
-      await group.receiveRaft(envelope.messages);
-      socket.end();
+      await group?.receiveRaft(envelope.messages);
       return;
     }
     if (envelope.kind !== "client") {
@@ -1120,8 +1190,13 @@ export class RabbitMqRaftNode {
         throw new RabbitMqRaftGroupError("Raft group is not available on the requested node");
       }
       const command = decodeProposalData(envelope.command);
-      const result = await group.handleClientRequest(command, envelope.timeoutMs);
-      socket.end(this.encodeEnvelope({
+      const { index, term, value } = await group.handleClientRequest(
+        command,
+        envelope.timeoutMs,
+        envelope.proposalId,
+      );
+      const result = { index, term, ...(value === undefined || envelope.omitValue === true ? {} : { value }) };
+      this.answer(socket, {
         version: RAFT_PROTOCOL_VERSION,
         clusterId: this.clusterId,
         groupId: envelope.groupId,
@@ -1130,10 +1205,10 @@ export class RabbitMqRaftNode {
         requestId: envelope.requestId,
         ok: true,
         result,
-      }));
+      });
     } catch (error) {
       const leaderId = error instanceof RabbitMqRaftNotLeaderError ? error.leaderId : undefined;
-      socket.end(this.encodeEnvelope({
+      this.answer(socket, {
         version: RAFT_PROTOCOL_VERSION,
         clusterId: this.clusterId,
         groupId: envelope.groupId,
@@ -1148,130 +1223,54 @@ export class RabbitMqRaftNode {
             : "error",
         message: error instanceof Error ? error.message : String(error),
         ...(leaderId === undefined ? {} : { leaderId }),
-      }));
+      });
       if (!(error instanceof RabbitMqRaftNotLeaderError) && leaderId === undefined) {
         this.reportError(toError(error));
       }
     }
   }
 
-  private async sendOneWay(memberId: string, envelope: RaftEnvelope): Promise<void> {
-    const member = this.membersById.get(memberId);
-    if (member === undefined) {
-      throw new RabbitMqRaftGroupError("Raft peer is not configured");
-    }
-    const socket = this.connectToMember(member);
-    if (!this.trackSocket(socket)) {
-      throw new Error("Raft node exceeded its active socket limit");
-    }
-    await new Promise<void>((resolveWrite, rejectWrite) => {
-      let settled = false;
-      let frameSent = false;
-      let timeout: NodeJS.Timeout | undefined;
-      const finish = (error?: Error): void => {
-        if (settled) {
-          return;
-        }
-        settled = true;
-        if (timeout !== undefined) {
-          clearTimeout(timeout);
-        }
-        socket.removeListener("error", onError);
-        socket.removeListener("close", onClose);
-        socket.removeListener("secureConnect", onSecureConnect);
-        if (error === undefined) {
-          resolveWrite();
-        } else {
-          rejectWrite(error);
-        }
-      };
-      const onError = (error: Error): void => finish(error);
-      const onClose = (): void => finish(frameSent
-        ? undefined
-        : new RabbitMqRaftGroupError("Raft peer closed before accepting a message"));
-      const onSecureConnect = (): void => {
-        try {
-          const frame = this.encodeEnvelope(envelope);
-          frameSent = true;
-          socket.end(frame, (error?: Error | null) => {
-            error === undefined || error === null ? finish() : finish(error);
-          });
-        } catch (error) {
-          finish(toError(error));
-        }
-      };
-      socket.once("error", onError);
-      socket.once("close", onClose);
-      socket.once("secureConnect", onSecureConnect);
-      timeout = setTimeout(() => finish(new Error("Raft peer connection timed out")), 2000);
-    }).finally(() => socket.destroy());
-  }
-
   private async requestMember(
     member: RabbitMqRaftMember,
-    envelope: ClientEnvelope
-      | SoleConnectionProbeEnvelope
-      | SoleConnectionCloseEnvelope
-      | ManagementSnapshotRequestEnvelope
-      | QuorumReplicaPrepareRequestEnvelope
-      | MembershipChangeRequestEnvelope
-      | StreamConnectionCloseRequestEnvelope,
+    envelope: RequestEnvelope,
     timeoutMs: number,
     abortSignal?: AbortSignal,
   ): Promise<ClusterEnvelope> {
-    if (abortSignal?.aborted) {
-      throw abortSignal.reason ?? new Error("Raft proposal was aborted");
+    const response = await this.peerConnection(member).request(
+      envelope.requestId,
+      this.encodeEnvelope(envelope),
+      timeoutMs,
+      abortSignal,
+    );
+    if (response.kind === "request-failed") {
+      throw new RabbitMqRaftGroupError(response.message);
     }
-    const socket = this.connectToMember(member);
-    if (!this.trackSocket(socket)) {
-      throw new Error("Raft node exceeded its active socket limit");
-    }
-    const frame = await new Promise<Buffer>((resolveFrame, rejectFrame) => {
-      let buffer = Buffer.alloc(0);
-      let settled = false;
-      const finish = (error?: Error, response?: Buffer) => {
-        if (settled) {
-          return;
-        }
-        settled = true;
-        abortSignal?.removeEventListener("abort", onAbort);
-        socket.destroy();
-        if (error !== undefined) {
-          rejectFrame(error);
-        } else if (response !== undefined) {
-          resolveFrame(response);
-        } else {
-          rejectFrame(new RabbitMqRaftGroupError("Raft leader closed the request without a response"));
-        }
-      };
-      const onAbort = () => finish(abortSignal?.reason instanceof Error
-        ? abortSignal.reason
-        : new Error("Raft proposal was aborted"));
-      abortSignal?.addEventListener("abort", onAbort, { once: true });
-      socket.once("error", (error) => finish(error));
-      socket.once("close", () => finish(new RabbitMqRaftGroupError("Raft leader closed the request without a response")));
-      socket.once("secureConnect", () => socket.write(this.encodeEnvelope(envelope)));
-      socket.on("data", (chunk: Buffer | string) => {
-        buffer = Buffer.concat([buffer, Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)]);
-        if (buffer.byteLength < 4) {
-          return;
-        }
-        const frameLength = buffer.readUInt32BE(0);
-        if (frameLength === 0 || frameLength > this.maxFrameBytes) {
-          finish(new RabbitMqRaftGroupError("Raft leader response exceeded the frame limit"));
-          return;
-        }
-        if (buffer.byteLength >= frameLength + 4) {
-          if (buffer.byteLength !== frameLength + 4) {
-            finish(new RabbitMqRaftGroupError("Raft leader returned trailing response data"));
-            return;
+    return response;
+  }
+
+  private peerConnection(member: RabbitMqRaftMember): RaftPeerConnection<ClusterEnvelope> {
+    let connection = this.peerConnections.get(member.id);
+    if (connection === undefined) {
+      connection = new RaftPeerConnection<ClusterEnvelope>({
+        connect: () => {
+          const socket = this.connectToMember(member);
+          if (!this.trackSocket(socket)) {
+            throw new RabbitMqRaftGroupError("Raft node exceeded its active socket limit");
           }
-          finish(undefined, buffer.subarray(4));
-        }
+          return socket;
+        },
+        decode: (frame) => {
+          const envelope = this.decodeEnvelope(frame);
+          return { envelope, requestId: "requestId" in envelope ? envelope.requestId : undefined };
+        },
+        maxFrameBytes: this.maxFrameBytes,
+        onError: (error) => {
+          if (!this.closing && isNonTransientNetworkError(error)) this.reportError(error);
+        },
       });
-      socket.setTimeout(timeoutMs, () => finish(new Error("Raft leader request timed out")));
-    });
-    return this.decodeEnvelope(frame);
+      this.peerConnections.set(member.id, connection);
+    }
+    return connection;
   }
 
   private connectToMember(member: RabbitMqRaftMember): TLSSocket {
@@ -1287,39 +1286,31 @@ export class RabbitMqRaftNode {
 
   private encodeEnvelope(envelope: ClusterEnvelope): Buffer {
     const payload = Buffer.from(JSON.stringify(envelope));
-    const signature = createHmac("sha256", this.options.secret).update(payload).digest("hex");
-    const signed: SignedEnvelope = { payload: envelope, signature };
-    const body = Buffer.from(JSON.stringify(signed));
-    if (body.byteLength > this.maxFrameBytes) {
+    const size = SIGNATURE_BYTES + payload.byteLength;
+    if (size > this.maxFrameBytes) {
       throw new RabbitMqRaftGroupError("Raft message exceeded the configured frame limit");
     }
-    const frame = Buffer.allocUnsafe(body.byteLength + 4);
-    frame.writeUInt32BE(body.byteLength, 0);
-    body.copy(frame, 4);
-    return frame;
+    return encodeRaftFrame([this.sign(payload), payload]);
+  }
+
+  private sign(payload: Buffer): Buffer {
+    return createHmac("sha256", this.options.secret).update(payload).digest();
   }
 
   private decodeEnvelope(bytes: Buffer): ClusterEnvelope {
-    let signed: SignedEnvelope;
+    const signature = bytes.subarray(0, SIGNATURE_BYTES);
+    const signed = bytes.subarray(SIGNATURE_BYTES);
+    if (signature.byteLength !== SIGNATURE_BYTES || !timingSafeEqual(signature, this.sign(signed))) {
+      throw new RabbitMqRaftGroupError("Raft peer message authentication failed");
+    }
+    let payload: ClusterEnvelope;
     try {
-      signed = JSON.parse(bytes.toString("utf8")) as SignedEnvelope;
+      payload = JSON.parse(signed.toString("utf8")) as ClusterEnvelope;
     } catch {
       throw new RabbitMqRaftGroupError("Raft peer sent malformed JSON");
     }
-    if (signed === null || typeof signed !== "object" || typeof signed.signature !== "string") {
-      throw new RabbitMqRaftGroupError("Raft peer sent an invalid envelope");
-    }
-    const payload = signed.payload;
     if (payload === null || typeof payload !== "object") {
       throw new RabbitMqRaftGroupError("Raft peer sent an invalid payload");
-    }
-    const expectedSignature = createHmac("sha256", this.options.secret)
-      .update(Buffer.from(JSON.stringify(payload)))
-      .digest();
-    const receivedSignature = Buffer.from(signed.signature, "hex");
-    if (receivedSignature.byteLength !== expectedSignature.byteLength
-      || !timingSafeEqual(receivedSignature, expectedSignature)) {
-      throw new RabbitMqRaftGroupError("Raft peer message authentication failed");
     }
     if (
       payload.version !== RAFT_PROTOCOL_VERSION
@@ -1406,7 +1397,12 @@ export class RabbitMqRaftNode {
       && (typeof payload.requestId !== "string" || typeof payload.closed !== "boolean")) {
       throw new RabbitMqRaftGroupError("Raft peer sent an invalid Stream connection close response");
     }
+    if (payload.kind === "request-failed"
+      && (typeof payload.requestId !== "string" || typeof payload.message !== "string")) {
+      throw new RabbitMqRaftGroupError("Raft peer sent an invalid failure response");
+    }
     if (payload.kind !== "raft"
+      && payload.kind !== "request-failed"
       && payload.kind !== "client"
       && payload.kind !== "response"
       && payload.kind !== "sole-connection-probe"
@@ -1458,7 +1454,15 @@ export class RabbitMqRaftGroup {
   private readonly owner: RabbitMqRaftNode;
   private readonly options: RabbitMqRaftGroupOptions;
   private readonly pendingMessages: unknown[][] = [];
-  private readonly pendingProposalResults = new Map<string, RabbitMqRaftAppliedValue | undefined>();
+  private readonly pendingProposals = new Map<string, PendingProposal>();
+  /** Commands of this node that were proposed to another member. */
+  private readonly watchedRequests = new Map<string, Pick<PendingProposal, "resolve" | "reject">>();
+  /** The latest request IDs in the order in which they were applied. */
+  private readonly appliedRequests = new Set<string>();
+  private unwrittenProposals: PendingProposal[] = [];
+  private proposalWrite: Promise<void> | undefined;
+  private receivedMessages: unknown[] = [];
+  private receiving = false;
   private node: RaftNode | undefined;
   private storage: SqliteStorage | undefined;
   private storagePath: string | undefined;
@@ -1476,6 +1480,8 @@ export class RabbitMqRaftGroup {
   private closeOperation: Promise<void> | undefined;
   private desiredLeaderMemberId: string | undefined;
   private desiredLeaderTimeoutMs = DEFAULT_PROPOSAL_TIMEOUT_MS;
+  /** How often this member still stands for election without waiting for the election timeout. */
+  private earlyCandidacies = 0;
   private leaderTransferInFlight = false;
   private leaderTransferScheduled = false;
   private leaderTransferRetryTimer: NodeJS.Timeout | undefined;
@@ -1766,49 +1772,55 @@ export class RabbitMqRaftGroup {
       }
       return;
     }
+    // Messages that arrive while others are written to disk are then written together.
+    this.receivedMessages.push(...messages);
+    if (this.receiving) return;
+    this.receiving = true;
     await this.enqueueCore(async () => {
-      for (const message of messages) {
-        const origin = readMessageOrigin(message);
-        if (origin !== undefined) {
-          const originMemberId = this.owner.memberForRaftId(origin);
-          if (originMemberId === undefined) {
-            throw new RabbitMqRaftGroupError("Raft message origin is not a configured cluster member");
-          }
-          if (!this.memberIds.includes(originMemberId)) {
-            continue;
-          }
-        }
-        try {
-          await this.requireNode().step(message);
-        } catch (error) {
-          const destination = readMessageDestination(message);
-          const originMember = origin === undefined ? "unknown" : this.owner.memberForRaftId(origin) ?? origin;
-          const destinationMember = destination === undefined
-            ? this.nodeId
-            : this.owner.memberForRaftId(destination) ?? destination;
-          throw new RabbitMqRaftGroupError(
-            "Raft group " + this.groupId + " rejected a message from " + originMember
-              + " to " + destinationMember + " with members [" + this.memberIds.join(",") + "] and learners ["
-              + this.learnerIds.join(",") + "]: "
-              + (error instanceof Error ? error.message : String(error)),
-          );
-        }
-      }
-      this.startTickingIfMember(this.requireNode());
+      this.receiving = false;
+      const received = this.receivedMessages;
+      this.receivedMessages = [];
+      await this.stepReceivedMessages(received);
     });
+  }
+
+  private async stepReceivedMessages(received: readonly unknown[]): Promise<void> {
+    const memberIds = this.memberIds;
+    const messages = received.filter((message) => {
+      const origin = readMessageOrigin(message);
+      if (origin === undefined) return true;
+      const originMemberId = this.owner.memberForRaftId(origin);
+      return originMemberId !== undefined && memberIds.includes(originMemberId);
+    });
+    const errors = await this.requireNode().stepMany(messages);
+    this.startTickingIfMember(this.requireNode());
+    const failed = errors.findIndex((error) => error !== undefined);
+    if (failed === -1) return;
+    const nameOf = (raftId: string | undefined, fallback: string): string => (
+      raftId === undefined ? fallback : this.owner.memberForRaftId(raftId) ?? raftId
+    );
+    throw new RabbitMqRaftGroupError(
+      "Raft group " + this.groupId + " rejected a message from "
+        + nameOf(readMessageOrigin(messages[failed]), "unknown")
+        + " to " + nameOf(readMessageDestination(messages[failed]), this.nodeId)
+        + " with members [" + this.memberIds.join(",") + "] and learners [" + this.learnerIds.join(",") + "]: "
+        + errors[failed]!.message,
+    );
   }
 
   async handleClientRequest(
     command: ProposalData,
     timeoutMs: number,
+    requestId?: string,
   ): Promise<RabbitMqRaftProposalResult> {
+    const options = { timeoutMs, ...(requestId === undefined ? {} : { requestId }) };
     await this.start();
     const status = await this.status();
     if (status === null) {
       throw new RabbitMqRaftGroupError("Raft group is not ready");
     }
     if (status.role === "leader") {
-      return this.proposeLocally(command, { timeoutMs });
+      return this.proposeLocally(command, options);
     }
     const leaderRaftId = status.lead;
     if (leaderRaftId === null || leaderRaftId === undefined) {
@@ -1819,7 +1831,7 @@ export class RabbitMqRaftGroup {
       throw new RabbitMqRaftNotLeaderError(undefined);
     }
     if (leaderId === this.nodeId) {
-      return this.proposeLocally(command, { timeoutMs });
+      return this.proposeLocally(command, options);
     }
     throw new RabbitMqRaftNotLeaderError(leaderId);
   }
@@ -1915,19 +1927,36 @@ export class RabbitMqRaftGroup {
             return;
           }
           const committedCommand = unwrapProposalCommand(data);
-          const value = await this.options.onApply(committedCommand.command, {
-            index,
-            term,
-          });
-          if (committedCommand.requestId !== undefined
-            && this.pendingProposalResults.has(committedCommand.requestId)) {
-            if (value !== undefined && !isRabbitMqRaftAppliedValue(value)) {
+          const proposal = committedCommand.requestId === undefined
+            ? undefined
+            : this.pendingProposals.get(committedCommand.requestId);
+          const watcher = committedCommand.requestId === undefined
+            ? undefined
+            : this.watchedRequests.get(committedCommand.requestId);
+          if (committedCommand.requestId !== undefined && this.isRepeatedRequest(committedCommand.requestId)) {
+            proposal?.resolve({ index, term, value: RABBITMQ_RAFT_REPEATED_COMMAND });
+            return;
+          }
+          try {
+            const value = await this.options.onApply(committedCommand.command, {
+              index,
+              term,
+              ...(proposal === undefined && watcher === undefined ? {} : { awaited: true }),
+            });
+            if (proposal !== undefined && value !== undefined && !isRabbitMqRaftAppliedValue(value)) {
               throw new RabbitMqRaftGroupError("Raft apply results must be JSON-safe values");
             }
-            const appliedValue = value === undefined
-              ? undefined
-              : value as RabbitMqRaftAppliedValue;
-            this.pendingProposalResults.set(committedCommand.requestId, appliedValue);
+            const result = {
+              index,
+              term,
+              ...(value === undefined ? {} : { value: value as RabbitMqRaftAppliedValue }),
+            };
+            proposal?.resolve(result);
+            watcher?.resolve(result);
+          } catch (error) {
+            proposal?.reject(toError(error));
+            watcher?.reject(toError(error));
+            throw error;
           }
         },
         onStateUpdate: (snapshot: RaftSnapshot) => {
@@ -1986,7 +2015,8 @@ export class RabbitMqRaftGroup {
       if (index < 1 || data === undefined) {
         throw new RabbitMqRaftGroupError("Raft application log contains an invalid record");
       }
-      const command = unwrapProposalCommand(data).command;
+      const { command, requestId } = unwrapProposalCommand(data);
+      if (requestId !== undefined && this.isRepeatedRequest(requestId)) continue;
       await this.options.onApply(command, { index, term, replayed: true });
     }
   }
@@ -2053,6 +2083,12 @@ export class RabbitMqRaftGroup {
   }
 
   private handleRaftStateUpdate(snapshot: RaftSnapshot): void {
+    if (snapshot.role !== "leader" && this.pendingProposals.size > 0) {
+      // Their callers find out from the next leader what became of them.
+      for (const proposal of [...this.pendingProposals.values()]) {
+        if (proposal.repeatable) proposal.reject(new RabbitMqRaftLeadershipLostError());
+      }
+    }
     const desiredLeaderMemberId = this.desiredLeaderMemberId;
     if (desiredLeaderMemberId === undefined) {
       return;
@@ -2144,38 +2180,118 @@ export class RabbitMqRaftGroup {
     if (this.closing || this.closed) {
       throw new RabbitMqRaftGroupError("Raft group is closing");
     }
-    const requestId = randomUUID().replaceAll("-", "");
-    this.pendingProposalResults.set(requestId, undefined);
-    try {
-      const result = await this.enqueueCore(async () => {
-        const node = this.requireNode();
-        const before = await node.status();
-        if (before?.role !== "leader") {
-          const leaderId = before?.lead == null
-            ? undefined
-            : this.owner.memberForRaftId(before.lead);
-          throw new RabbitMqRaftNotLeaderError(leaderId);
-        }
-        await node.propose(wrapProposalCommand(requestId, command));
-        const after = await node.status();
-        if (after === null) {
-          throw new RabbitMqRaftGroupError("Raft node stopped while proposing a command");
-        }
-        return { index: after.lastLogIndex, term: after.term };
-      });
-      const waitOptions: WaitForCommitOptions = {
-        localApply: true,
-        timeout: options.timeoutMs ?? DEFAULT_PROPOSAL_TIMEOUT_MS,
-        abortSignal: options.abortSignal === undefined
-          ? this.closeController.signal
-          : AbortSignal.any([options.abortSignal, this.closeController.signal]),
-      };
-      await this.requireNode().waitForCommit(result.index, waitOptions);
-      const value = this.pendingProposalResults.get(requestId);
-      return value === undefined ? result : { ...result, value };
-    } finally {
-      this.pendingProposalResults.delete(requestId);
+    const requestId = options.requestId ?? createRabbitMqRaftRequestId();
+    const pending = this.pendingProposals.get(requestId);
+    if (pending !== undefined) return pending.promise;
+    const timeoutMs = options.timeoutMs ?? DEFAULT_PROPOSAL_TIMEOUT_MS;
+    const signal = options.abortSignal === undefined
+      ? this.closeController.signal
+      : AbortSignal.any([options.abortSignal, this.closeController.signal]);
+    signal.throwIfAborted();
+    let resolveResult: (result: RabbitMqRaftProposalResult) => void = () => undefined;
+    let rejectResult: (error: Error) => void = () => undefined;
+    const promise = new Promise<RabbitMqRaftProposalResult>((resolve, reject) => {
+      resolveResult = resolve;
+      rejectResult = reject;
+    });
+    const finish = (): void => {
+      clearTimeout(timer);
+      signal.removeEventListener("abort", onAbort);
+      this.pendingProposals.delete(requestId);
+    };
+    const reject = (error: Error): void => {
+      finish();
+      rejectResult(error);
+    };
+    const onAbort = (): void => reject(Object.assign(new Error("Operation aborted"), { code: "AbortError" }));
+    const timer = setTimeout(
+      () => reject(Object.assign(new Error("Operation timed out"), { code: "Timeout" })),
+      timeoutMs,
+    );
+    signal.addEventListener("abort", onAbort, { once: true });
+    const proposal: PendingProposal = {
+      requestId,
+      promise,
+      repeatable: options.requestId !== undefined,
+      command: wrapProposalCommand(requestId, command),
+      resolve: (result) => {
+        finish();
+        resolveResult(result);
+      },
+      reject,
+    };
+    this.pendingProposals.set(requestId, proposal);
+    this.unwrittenProposals.push(proposal);
+    this.scheduleProposalWrite();
+    return promise;
+  }
+
+  /** Reports the result of a command when this member applies it, whichever member was the leader. */
+  watchRequest(requestId: string): { readonly applied: Promise<RabbitMqRaftProposalResult>; stop(): void } {
+    const applied = new Promise<RabbitMqRaftProposalResult>((resolve, reject) => {
+      this.watchedRequests.set(requestId, { resolve, reject });
+    });
+    return { applied, stop: () => this.watchedRequests.delete(requestId) };
+  }
+
+  /** Whether the group has applied a command with this ID before. The same on every member. */
+  private isRepeatedRequest(requestId: string): boolean {
+    if (this.appliedRequests.has(requestId)) return true;
+    this.appliedRequests.add(requestId);
+    if (this.appliedRequests.size > REMEMBERED_REQUESTS) {
+      for (const oldest of this.appliedRequests) {
+        this.appliedRequests.delete(oldest);
+        break;
+      }
     }
+    return false;
+  }
+
+  /** Writes the waiting proposals together. Those that arrive during the write go into the next one. */
+  private scheduleProposalWrite(): void {
+    if (this.proposalWrite !== undefined || this.unwrittenProposals.length === 0) return;
+    this.proposalWrite = this.enqueueCore(async () => {
+      this.proposalWrite = undefined;
+      const proposals = this.takeProposalsToWrite();
+      this.scheduleProposalWrite();
+      try {
+        const node = this.requireNode();
+        const status = await node.status();
+        if (status?.role !== "leader") {
+          throw new RabbitMqRaftNotLeaderError(status?.lead == null
+            ? undefined
+            : this.owner.memberForRaftId(status.lead));
+        }
+        const errors = await node.proposeMany(proposals.map((proposal) => proposal.command));
+        errors.forEach((error, index) => {
+          if (error !== undefined) proposals[index]!.reject(error);
+        });
+      } catch (error) {
+        for (const proposal of proposals) proposal.reject(toError(error));
+      }
+    });
+  }
+
+  private takeProposalsToWrite(): PendingProposal[] {
+    let count = 0;
+    let bytes = 0;
+    while (count < this.unwrittenProposals.length && count < MAX_PROPOSALS_PER_WRITE) {
+      bytes += this.unwrittenProposals[count]!.command.byteLength;
+      if (count > 0 && bytes > MAX_PROPOSAL_BYTES_PER_WRITE) break;
+      count += 1;
+    }
+    return this.unwrittenProposals.splice(0, count).filter((proposal) => (
+      this.pendingProposals.has(proposal.requestId)
+    ));
+  }
+
+  /** Resolves when this node has applied the entry with this index. */
+  async waitUntilApplied(index: number, timeoutMs = DEFAULT_PROPOSAL_TIMEOUT_MS): Promise<void> {
+    await this.requireNode().waitForCommit(index, {
+      localApply: true,
+      timeout: timeoutMs,
+      abortSignal: this.closeController.signal,
+    });
   }
 
   private async proposeThroughLeader(
@@ -2205,13 +2321,18 @@ export class RabbitMqRaftGroup {
     if (this.tickTimer !== undefined || this.closing || this.closed) {
       return;
     }
-    this.tickTimer = setInterval(() => {
+    const firstCandidate = this.options.firstCandidate ?? this.configuredMemberIds[0];
+    if (firstCandidate === this.nodeId) this.earlyCandidacies = MAX_EARLY_CANDIDACIES;
+    const tick = (): void => {
       if (this.tickPending || this.closing || this.closed) {
         return;
       }
       const now = Date.now();
       this.tickPending = true;
-      void this.enqueueCore(() => node.manualTick()).catch((error: unknown) => {
+      void this.enqueueCore(async () => {
+        await node.manualTick();
+        await this.standForEarlyElection(node);
+      }).catch((error: unknown) => {
         this.owner.report(toError(error));
       }).finally(() => {
         this.tickPending = false;
@@ -2227,8 +2348,28 @@ export class RabbitMqRaftGroup {
           this.learnerPromotionPending = false;
         });
       }
-    }, this.options.tickIntervalMs ?? DEFAULT_TICK_INTERVAL_MS);
+    };
+    this.tickTimer = setInterval(tick, this.options.tickIntervalMs ?? DEFAULT_TICK_INTERVAL_MS);
     this.tickTimer.unref();
+    tick();
+  }
+
+  /**
+   * Without this a new group would wait one or two seconds for the first election timeout. Members
+   * that hear from a leader ignore the request, so it cannot disturb a group that works.
+   */
+  private async standForEarlyElection(node: RaftNode): Promise<void> {
+    if (this.earlyCandidacies === 0) return;
+    const raftId = this.owner.raftIdForMember(this.nodeId);
+    const status = await node.status();
+    if (status === null || raftId === undefined || !node.peers.includes(raftId)
+      || status.role === "leader" || status.lead != null) {
+      this.earlyCandidacies = 0;
+      return;
+    }
+    this.earlyCandidacies -= 1;
+    // The other members get some time to answer.
+    if (this.earlyCandidacies % 2 === 1) await node.campaign();
   }
 
   private stopTicking(): void {
@@ -2546,6 +2687,29 @@ function isRabbitMqRaftProposalResult(value: unknown): value is RabbitMqRaftProp
   return Number.isSafeInteger(result.index)
     && Number.isSafeInteger(result.term)
     && (!Object.hasOwn(result, "value") || isRabbitMqRaftAppliedValue(result.value));
+}
+
+/**
+ * Whether the same operation may succeed later. The failed one may still have been carried out:
+ * a command that must not be applied twice is proposed again under the same request ID.
+ */
+export function isTransientRaftError(error: unknown): boolean {
+  if (error instanceof RabbitMqRaftNotLeaderError) {
+    return true;
+  }
+  if (error instanceof RabbitMqRaftGroupUnavailableError) {
+    return true;
+  }
+  if (!(error instanceof Error)) {
+    return false;
+  }
+  if (error.message.includes("timed out")
+    || error.message.includes("closed the request")
+    || error.message.includes(LEADERSHIP_LOST_MESSAGE)) {
+    return true;
+  }
+  return isRecord(error) && typeof error.code === "string"
+    && ["ECONNREFUSED", "ECONNRESET", "EPIPE", "ETIMEDOUT", "ENETUNREACH", "EHOSTUNREACH"].includes(error.code);
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {

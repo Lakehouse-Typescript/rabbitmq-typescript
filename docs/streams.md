@@ -104,7 +104,9 @@ queue metadata and stream offset bounds while segment files provide message repl
 Standalone durable streams keep offset and filter metadata available in memory and load
 message payloads from their segment files when a consumer receives them.
 
-When clustering is configured, streams replicate through the cluster. The
+When clustering is configured, streams replicate through the cluster. Retention then limits
+which entries consumers can read, but it does not free disk space, because the
+[Raft log is not compacted](./broker.md#clustered-quorum-queues). The
 `x-initial-cluster-size` queue argument sets the initial replica count. By default,
 replicas span all configured cluster members. `queueLeaderLocator` on the server sets the
 default placement for new stream leaders and defaults to `client-local`. A queue's

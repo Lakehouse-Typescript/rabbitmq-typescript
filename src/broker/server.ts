@@ -1,4 +1,4 @@
-import { createHash, randomUUID } from "node:crypto";
+import { randomBytes, createHash, randomUUID } from "node:crypto";
 import { link, lstat, rm, unlink } from "node:fs/promises";
 import { totalmem } from "node:os";
 import {
@@ -12,7 +12,7 @@ import {
 import { createServer as createHttpServer, type IncomingMessage } from "node:http";
 import { createServer as createTlsServer, TLSSocket, type TlsOptions } from "node:tls";
 import { createServer as createHttpsServer } from "node:https";
-import { dirname, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import type { Duplex } from "node:stream";
 import type {
   RabbitMqAuthenticationProvider,
@@ -39,6 +39,7 @@ import {
 } from "./stream-connection.js";
 import { createEmptySnapshot, RabbitMqJournal } from "./persistence.js";
 import {
+  isTransientRaftError,
   RabbitMqRaftNode,
   type RabbitMqRaftGroup,
   type RabbitMqRaftManagementSnapshotQuery,
@@ -188,6 +189,11 @@ export interface RabbitMqServerClusterOptions {
   readonly members: readonly RabbitMqServerClusterMember[];
   readonly secret: string;
   readonly tls: RabbitMqServerClusterTlsOptions;
+  /**
+   * How long a starting node waits for a majority of the members before `listen` fails.
+   * Five minutes by default.
+   */
+  readonly startTimeoutMs?: number;
 }
 
 export interface RabbitMqServerClusterMember {
@@ -218,6 +224,7 @@ export interface RabbitMqTlsListenerOptions {
   readonly options: TlsOptions;
 }
 
+const SAFE_UNIX_SOCKET_PATH_BYTES = 103;
 const DEFAULT_USERS = Object.freeze({ guest: "guest" });
 const DEFAULT_VIRTUAL_HOSTS = Object.freeze(["/"]);
 const DEFAULT_MAX_MESSAGE_SIZE_BYTES = 16 * 1024 * 1024;
@@ -229,6 +236,8 @@ const DEFAULT_MEMORY_HIGH_WATERMARK_RATIO = 0.6;
 const DEFAULT_DISK_FREE_LIMIT_BYTES = 50_000_000;
 const DEFAULT_RESOURCE_ALARM_CHECK_INTERVAL_MS = 10_000;
 const USER_LIMIT_LEASE_RENEWAL_INTERVAL_MS = 10_000;
+const DEFAULT_CLUSTER_START_TIMEOUT_MS = 300_000;
+const CLUSTER_START_REPORT_MS = 10_000;
 const DEFAULT_MQTT_MAX_PACKET_SIZE_BYTES = 16 * 1024 * 1024;
 const DEFAULT_MQTT_MAX_UNAUTHENTICATED_PACKET_SIZE_BYTES = 65_536;
 const DEFAULT_MQTT_SESSION_EXPIRY_SECONDS = 1_800;
@@ -309,6 +318,7 @@ export class RabbitMqServer {
   private readonly dataDirectory: string | undefined;
   private readonly clusterNode: RabbitMqRaftNode | undefined;
   private readonly clusterMembers: readonly RabbitMqServerClusterMember[] | undefined;
+  private readonly clusterStartTimeoutMs: number;
   private readonly quorumMemberPlacementTag: string | undefined;
   private authenticationClusterGroup: RabbitMqRaftGroup | undefined;
   private policyClusterGroup: RabbitMqRaftGroup | undefined;
@@ -592,6 +602,8 @@ export class RabbitMqServer {
         dataDirectory: join(this.dataDirectory, "raft"),
         secret: clusterOptions.secret,
         tls: clusterOptions.tls,
+        // A frame holds at least one message in Base64, next to its properties.
+        maxFrameBytes: Math.max(64 * 1024 * 1024, 2 * maxMessageSize + 1024 * 1024),
         onError: this.onError,
         onSoleConnectionProbe: (probe) => this.isAmqp10SoleConnectionActive(probe),
         onSoleConnectionClose: (probe) => this.closeAmqp10SoleConnection(probe),
@@ -633,6 +645,8 @@ export class RabbitMqServer {
         ),
       });
     this.clusterMembers = options.cluster?.members;
+    this.clusterStartTimeoutMs = options.cluster?.startTimeoutMs ?? DEFAULT_CLUSTER_START_TIMEOUT_MS;
+    validateBoundedInteger(this.clusterStartTimeoutMs, 1, 0x7fff_ffff, "cluster.startTimeoutMs");
     this.quorumMemberPlacementTag = options.quorumMemberPlacementTag;
     const brokerStateOptions: BrokerStateOptions = {
       allowTransientNonExclusiveQueues: options.allowTransientNonExclusiveQueues ?? false,
@@ -709,6 +723,7 @@ export class RabbitMqServer {
       maxMessageSize,
       authenticationStore: this.authenticationStore,
       runtimeParameterStore: this.runtimeParameterStore,
+      nodeName: this.clusterNode?.nodeId ?? "rabbit@localhost",
       ...(options.authenticationProvider === undefined
         ? {}
         : { authenticationProvider: options.authenticationProvider }),
@@ -762,7 +777,7 @@ export class RabbitMqServer {
     this.unixSocketListener?.on("error", this.onError);
     this.unixSocketBindPath = this.unixSocketPath === undefined
       ? undefined
-      : join(dirname(this.unixSocketPath), ".rabbitmq-" + randomUUID() + ".sock");
+      : temporaryUnixSocketPath(this.unixSocketPath);
     this.tlsListener = options.tls === undefined
       ? undefined
       : createTlsServer(options.tls.options, (socket) => this.accept(socket));
@@ -1376,6 +1391,7 @@ export class RabbitMqServer {
     }
     await this.closeListeners();
     await Promise.all([...this.activeConnections]);
+    await Promise.all([...this.brokers.values()].map((broker) => broker.finishSettlements(2_000)));
     for (const broker of this.brokers.values()) {
       broker.stop();
     }
@@ -1434,7 +1450,17 @@ export class RabbitMqServer {
     if (listener === undefined || socketPath === undefined || bindPath === undefined) {
       return;
     }
-    await listenOnPath(listener, bindPath);
+    try {
+      await listenOnPath(listener, bindPath);
+    } catch (error) {
+      if (errorCode(error) !== "EINVAL") throw error;
+      const invalid = new Error(
+        "EINVAL - Unix socket path is not usable on this system, it may be too long: " + socketPath,
+        { cause: error },
+      );
+      Object.assign(invalid, { code: "EINVAL" });
+      throw invalid;
+    }
     const stat = await lstat(bindPath, { bigint: true });
     if (!stat.isSocket()) {
       throw new Error("Unix socket listener path does not refer to a socket");
@@ -1523,6 +1549,7 @@ export class RabbitMqServer {
           this.journals.set(virtualHost, openedJournal.journal);
         }
         await this.clusterNode?.start();
+        const startDeadline = Date.now() + this.clusterStartTimeoutMs;
         if (this.clusterNode !== undefined) {
           const members = this.clusterMembers;
           if (members === undefined) throw new Error("Cluster members were not configured");
@@ -1565,7 +1592,14 @@ export class RabbitMqServer {
             const result = await group.propose(Buffer.from(JSON.stringify({ version: 1, command }), "utf8"));
             return result.value;
           });
-          await this.authenticationStore.clearRuntimeUserLimitLeases();
+          await this.waitForClusterMajority(startDeadline, [
+            this.authenticationClusterGroup,
+            this.policyClusterGroup,
+            this.virtualHostClusterGroup,
+          ]);
+          await this.retryDuringStart(startDeadline, () => (
+            this.authenticationStore.clearRuntimeUserLimitLeases()
+          ));
           this.userLimitLeaseRenewalTimer = setInterval(() => {
             void this.authenticationStore.renewRuntimeUserLimitLeases().catch((error: unknown) => {
               this.onError(error instanceof Error ? error : new Error(String(error)));
@@ -1584,7 +1618,9 @@ export class RabbitMqServer {
             await this.openVirtualHostBroker(virtualHost, broker);
           }
         }
-        await Promise.all([...this.brokers.values()].map((broker) => broker.initializeCluster()));
+        await Promise.all([...this.brokers.values()].map((broker) => (
+          this.retryDuringStart(startDeadline, () => broker.initializeCluster())
+        )));
         this.initialized = true;
       } catch (error) {
         await Promise.all(
@@ -1600,6 +1636,55 @@ export class RabbitMqServer {
       await initialization;
     } finally {
       this.initialization = undefined;
+    }
+  }
+
+  /** Without a majority of the members a node can neither read nor change what the cluster shares. */
+  private async waitForClusterMajority(deadline: number, groups: readonly RabbitMqRaftGroup[]): Promise<void> {
+    const reportAt = Date.now() + CLUSTER_START_REPORT_MS;
+    let reported = false;
+    for (const group of groups) {
+      while (true) {
+        const status = await group.status();
+        if (status?.role === "leader" || (status !== null && status.lead != null)) break;
+        this.requireStarting();
+        if (Date.now() >= deadline) {
+          throw new Error("RabbitMQ node could not start: a majority of the cluster members is not available");
+        }
+        if (!reported && Date.now() >= reportAt) {
+          reported = true;
+          this.reportStartProblem(new Error("RabbitMQ node is waiting for a majority of the cluster members"));
+        }
+        await new Promise<void>((resolve) => setTimeout(resolve, 25));
+      }
+    }
+  }
+
+  private async retryDuringStart(deadline: number, operation: () => Promise<void>): Promise<void> {
+    while (true) {
+      try {
+        await operation();
+        return;
+      } catch (error) {
+        this.requireStarting();
+        if (Date.now() >= deadline || !isTransientRaftError(error)) throw error;
+        this.reportStartProblem(error);
+        await new Promise<void>((resolve) => setTimeout(resolve, 100));
+      }
+    }
+  }
+
+  private requireStarting(): void {
+    if (this.closeRequested || this.closed) {
+      throw new Error("RabbitMQ server was closed before it started listening");
+    }
+  }
+
+  private reportStartProblem(error: unknown): void {
+    try {
+      this.onError(error instanceof Error ? error : new Error(String(error)));
+    } catch {
+      // Error reporting is isolated from the start.
     }
   }
 
@@ -1657,6 +1742,7 @@ export class RabbitMqServer {
       handshakeTimeoutMs: this.settings.handshakeTimeoutMs,
       authenticationStore: this.authenticationStore,
       runtimeParameterStore: this.runtimeParameterStore,
+      nodeName: this.clusterNode?.nodeId ?? "rabbit@localhost",
       ...(this.settings.authenticationProvider === undefined
         ? {}
         : { authenticationProvider: this.settings.authenticationProvider }),
@@ -2373,6 +2459,19 @@ function listenOn(server: Server, port: number, host: string): Promise<void> {
     server.once("listening", onListening);
     server.listen(port, host);
   });
+}
+
+/**
+ * Path the listener binds before it is linked into place. Operating systems cap socket
+ * paths at little more than 100 bytes, so a long path gets a name no longer than its own.
+ */
+function temporaryUnixSocketPath(socketPath: string): string {
+  const directory = dirname(socketPath);
+  const random = randomBytes(16).toString("hex");
+  const preferred = join(directory, ".rmq-" + random.slice(0, 12));
+  return Buffer.byteLength(preferred) <= SAFE_UNIX_SOCKET_PATH_BYTES
+    ? preferred
+    : join(directory, random.slice(0, Math.max(1, Buffer.byteLength(basename(socketPath)))));
 }
 
 function listenOnPath(server: Server, socketPath: string): Promise<void> {

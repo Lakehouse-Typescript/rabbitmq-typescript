@@ -7,6 +7,7 @@ import type {
 } from "./authentication.js";
 import type { RabbitMqAuthenticationStore } from "./auth-store.js";
 import type { RabbitMqRuntimeParameterStore } from "./runtime-parameter-store.js";
+import { rabbitMqServerProperties } from "./server-properties.js";
 import type { RabbitMqManagementConnectionRecord } from "./connection.js";
 import { decodeContentHeader } from "../protocol/amqp091/content.js";
 import { BrokerOperationError } from "../error-definitions.js";
@@ -20,11 +21,13 @@ import {
 } from "../protocol/stream/frame.js";
 import { encodeRabbitMqStreamDeliveryFrame } from "../protocol/stream/delivery.js";
 import { RabbitMqStreamReader, RabbitMqStreamWriter } from "../protocol/stream/value.js";
+import { OrderedReplies } from "./ordered-replies.js";
 import {
   compileRabbitMqPermissions,
   type CompiledRabbitMqPermissions,
 } from "./permissions.js";
 import {
+  type BrokerPublishResult,
   BrokerState,
   type BrokerConsumer,
   type BrokerMessage,
@@ -127,6 +130,7 @@ export interface RabbitMqStreamConnectionOptions {
   readonly handshakeTimeoutMs: number;
   readonly authenticationStore: RabbitMqAuthenticationStore;
   readonly runtimeParameterStore: RabbitMqRuntimeParameterStore;
+  readonly nodeName: string;
   readonly authenticationProvider?: RabbitMqAuthenticationProvider;
   readonly allowGuestRemote: boolean;
   readonly virtualHosts: readonly string[];
@@ -226,6 +230,12 @@ export class RabbitMqStreamConnection {
   private readonly input: StreamFrameInput;
   private readonly frameDecoder: RabbitMqStreamFrameDecoder;
   private readonly peerAddress: string | undefined;
+  /** Publish confirms that wait for their messages to be on disk. */
+  private readonly publishReplies = new OrderedReplies((error) => {
+    if (this.socket.destroyed) return;
+    this.reportError(error);
+    this.socket.destroy();
+  });
   private readonly publishers = new Map<number, StreamPublisher>();
   private readonly subscriptions = new Map<number, StreamSubscription>();
   private readonly clientProperties: Array<readonly [string, string]> = [];
@@ -431,7 +441,9 @@ export class RabbitMqStreamConnection {
       case RABBITMQ_STREAM_KEY.SASL_AUTHENTICATE:
         await this.handleSaslAuthenticate(frame);
         return;
-      case 0x8014:
+      // Clients answer the Tune request with either the response key or the request key.
+      case RABBITMQ_STREAM_KEY.TUNE:
+      case RABBITMQ_STREAM_KEY.TUNE | 0x8000:
         await this.handleTuneResponse(frame);
         return;
       case RABBITMQ_STREAM_KEY.OPEN:
@@ -513,10 +525,17 @@ export class RabbitMqStreamConnection {
       this.readRequiredString(values, "client property value"),
     ] as const));
     reader.expectEnd();
+    const properties = rabbitMqServerProperties({
+      nodeName: this.options.nodeName,
+      clusterName: this.options.runtimeParameterStore.clusterName(this.options.nodeName),
+    });
     const writer = new RabbitMqStreamWriter()
       .writeUint32(this.readCorrelationId(frame.payload))
       .writeUint16(RABBITMQ_STREAM_RESPONSE_CODE.OK)
-      .writeArray([], () => undefined);
+      .writeArray(properties, (values, [name, value]) => {
+        values.writeString(name);
+        values.writeString(value);
+      });
     await this.sendResponse(frame, writer);
   }
 
@@ -1158,6 +1177,7 @@ export class RabbitMqStreamConnection {
     const publisherId = reader.readUint8();
     reader.expectEnd();
     const correlationId = this.readCorrelationId(frame.payload);
+    await this.publishReplies.drain();
     const responseCode = this.publishers.delete(publisherId)
       ? RABBITMQ_STREAM_RESPONSE_CODE.OK
       : RABBITMQ_STREAM_RESPONSE_CODE.PUBLISHER_DOES_NOT_EXIST;
@@ -1181,6 +1201,7 @@ export class RabbitMqStreamConnection {
     reader.expectEnd();
     const publisher = this.publishers.get(publisherId);
     const confirmations: bigint[] = [];
+    const persistence: Array<Promise<unknown>> = [];
     const errors: Array<readonly [bigint, number]> = [];
     if (publisher !== undefined) publisher.messagesPublished += messages.length;
     for (const published of messages) {
@@ -1189,7 +1210,7 @@ export class RabbitMqStreamConnection {
         continue;
       }
       try {
-        await this.publishStreamMessage(
+        const { persisted } = await this.publishStreamMessage(
           publisher.stream,
           published.message,
           published.filterValue ?? null,
@@ -1203,16 +1224,37 @@ export class RabbitMqStreamConnection {
           publisherId,
         );
         confirmations.push(published.publishingId);
-        publisher.messagesConfirmed += 1;
+        if (persisted !== undefined) persistence.push(persisted);
       } catch (error) {
         errors.push([published.publishingId, responseCodeForBrokerError(error)]);
-        publisher.messagesErrored += 1;
       }
     }
+    await this.publishReplies.send(
+      persistence.length === 0 ? undefined : Promise.all(persistence).then(() => undefined),
+      async (failure) => {
+        if (failure !== undefined) {
+          const responseCode = responseCodeForBrokerError(failure);
+          errors.push(...confirmations.splice(0).map((publishingId) => [publishingId, responseCode] as const));
+        }
+        if (publisher !== undefined) {
+          publisher.messagesConfirmed += confirmations.length;
+          publisher.messagesErrored += errors.length;
+        }
+        await this.sendPublishOutcomes(frame.version, publisherId, confirmations, errors);
+      },
+    );
+  }
+
+  private async sendPublishOutcomes(
+    version: number,
+    publisherId: number,
+    confirmations: readonly bigint[],
+    errors: readonly (readonly [bigint, number])[],
+  ): Promise<void> {
     if (confirmations.length > 0) {
       await this.sendFrame({
         key: RABBITMQ_STREAM_KEY.PUBLISH_CONFIRM,
-        version: frame.version,
+        version,
         payload: new RabbitMqStreamWriter()
           .writeUint8(publisherId)
           .writeArray(confirmations, (writer, publishingId) => writer.writeUint64(publishingId))
@@ -1222,7 +1264,7 @@ export class RabbitMqStreamConnection {
     if (errors.length > 0) {
       await this.sendFrame({
         key: RABBITMQ_STREAM_KEY.PUBLISH_ERROR,
-        version: frame.version,
+        version,
         payload: new RabbitMqStreamWriter()
           .writeUint8(publisherId)
           .writeArray(errors, (writer, [publishingId, responseCode]) => {
@@ -1553,7 +1595,7 @@ export class RabbitMqStreamConnection {
     filterValue: string | null,
     publisherSequence?: BrokerStreamPublisherSequence,
     publisherId = 0,
-  ): Promise<void> {
+  ): Promise<Pick<BrokerPublishResult, "persisted">> {
     if (!this.isOpen() || messageBytes === null) {
       throw new BrokerOperationError("Stream publish requires an open connection and a message", 406);
     }
@@ -1604,10 +1646,11 @@ export class RabbitMqStreamConnection {
       connectionName: this.id,
       channelNumber: publisherId,
       username: username ?? "",
-    });
+    }, { deferPersistence: true });
     if (result.rejected || !result.destinations.includes(stream)) {
       throw new BrokerOperationError("Stream rejected the published message", 406);
     }
+    return result;
   }
 
   private isStream(stream: string): boolean {
@@ -1624,6 +1667,7 @@ export class RabbitMqStreamConnection {
     reader.readUint16();
     reader.readString();
     reader.expectEnd();
+    await this.publishReplies.drain();
     await this.sendResponse(
       frame,
       new RabbitMqStreamWriter()

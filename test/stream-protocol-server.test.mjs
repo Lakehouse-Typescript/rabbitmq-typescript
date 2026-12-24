@@ -63,6 +63,7 @@ async function connectAndOpen(
   virtualHost = "/",
   useTls = false,
   expectedOpenCode = 1,
+  tuneKey = 0x8014,
 ) {
   const address = await server.listen();
   const streamAddress = useTls ? server.streamTlsAddress() : server.streamAddress();
@@ -78,7 +79,8 @@ async function connectAndOpen(
   let reader = new RabbitMqStreamReader(frame.payload);
   assert.equal(reader.readUint32(), 1);
   assert.equal(reader.readUint16(), 1);
-  assert.deepEqual(reader.readArray((values) => [values.readString(), values.readString()]), []);
+  const properties = new Map(reader.readArray((values) => [values.readString(), values.readString()]));
+  assert.equal(properties.get("version"), "4.4.2");
   reader.expectEnd();
 
   sendFrame(socket, 0x0012, requestPayload(2));
@@ -107,7 +109,7 @@ async function connectAndOpen(
   const frameMax = reader.readUint32();
   const heartbeat = reader.readUint32();
   reader.expectEnd();
-  sendFrame(socket, 0x8014, new RabbitMqStreamWriter().writeUint32(frameMax).writeUint32(heartbeat).toBuffer());
+  sendFrame(socket, tuneKey, new RabbitMqStreamWriter().writeUint32(frameMax).writeUint32(heartbeat).toBuffer());
 
   sendFrame(socket, 0x0015, requestPayload(4, (writer) => writer.writeString(virtualHost)));
   frame = await readFrame();
@@ -120,6 +122,16 @@ async function connectAndOpen(
   assert.ok(address.port > 0);
   return { socket, readFrame, streamAddress };
 }
+
+test("accepts a Tune answer that uses the request key", async () => {
+  const server = createRabbitMqServer({ host: "127.0.0.1", port: 0, stream: { host: "127.0.0.1", port: 0 } });
+  try {
+    const { socket } = await connectAndOpen(server, "guest", "guest", "/", false, 1, 0x0014);
+    socket.destroy();
+  } finally {
+    await server.close();
+  }
+});
 
 test("serves Stream authentication, tuning, open, metadata, create, and delete", async () => {
   const dataDirectory = mkdtempSync(join(tmpdir(), "rabbitmq-stream-protocol-"));

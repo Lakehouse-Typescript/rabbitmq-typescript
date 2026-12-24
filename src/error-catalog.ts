@@ -1,5 +1,6 @@
 export {
   RabbitMqRaftGroupUnavailableError,
+  RabbitMqRaftLeadershipLostError,
   RabbitMqRaftNotLeaderError,
 } from './broker/raft-cluster.js';
 export {

@@ -153,8 +153,17 @@ export type DurableJournalEvent = DurableJournalMutation
   | { type: "checkpoint"; state: DurableBrokerSnapshot };
 
 export interface DurableJournal {
+  /**
+   * Adds an event after every event appended before it. The event reaches the disk soon
+   * after, and is only certain to survive a crash once a later `sync()` has resolved.
+   */
   append(event: DurableJournalEvent): Promise<void>;
-  compactIfNeeded(snapshot: DurableBrokerSnapshot): Promise<void>;
+  /** Resolves when every event appended so far is on disk. Concurrent callers share one disk sync. */
+  sync(): Promise<void>;
+  /** Whether the journal has grown enough, or failed in a way, that calls for `checkpoint()`. */
+  needsCheckpoint(): boolean;
+  /** Replaces the journal with a snapshot that includes every event appended so far. */
+  checkpoint(snapshot: DurableBrokerSnapshot): Promise<void>;
   readStreamEntries?(
     queueName: string,
     firstOffset: string,
@@ -173,16 +182,26 @@ export interface DurableJournal {
 const JOURNAL_FILE = "rabbitmq-typescript.journal";
 const LOCK_FILE = "rabbitmq-typescript.lock";
 const COMPACT_AT_BYTES = 16 * 1024 * 1024;
+/** Unwritten events are held in memory up to this size, then appends wait for the disk. */
+const MAX_PENDING_BYTES = 8 * 1024 * 1024;
+/** Messages in a checkpoint are written in records of about this size. */
+const CHECKPOINT_RECORD_BYTES = 1024 * 1024;
+const JOURNAL_READ_BYTES = 1024 * 1024;
+const CHECKPOINT_RETRY_DELAY_MS = 1_000;
 
 export class RabbitMqStreamSegmentStore {
   private readonly handles = new Map<string, FileHandle>();
   private readonly indexedQueues = new Set<string>();
   private readonly entryIndexes = new Map<string, Map<string, IndexedStreamSegmentRecord>>();
   private readonly syncedQueueDirectories = new Set<string>();
+  private readonly segmentSizes = new Map<string, number>();
+  private readonly unsyncedHandles = new Set<FileHandle>();
+  private readonly partialWrites = new Map<string, number>();
   private writeSequence = 0n;
 
   constructor(readonly rootDirectory: string) {}
 
+  /** Writes an entry. It can be read back at once, and is on disk after the next `sync()`. */
   async append(
     queueName: string,
     segmentStartOffset: string,
@@ -194,8 +213,8 @@ export class RabbitMqStreamSegmentStore {
     assertStreamOffset(offset, "stream entry offset");
     assertStreamOffset(timestampMs, "stream entry timestamp");
     const directory = this.queueDirectory(queueName);
-    await mkdir(directory, { recursive: true, mode: 0o700 });
     if (!this.syncedQueueDirectories.has(queueName)) {
+      await mkdir(directory, { recursive: true, mode: 0o700 });
       await syncDirectory(path.dirname(this.rootDirectory));
       await syncDirectory(this.rootDirectory);
       this.syncedQueueDirectories.add(queueName);
@@ -229,12 +248,24 @@ export class RabbitMqStreamSegmentStore {
     if (payload.byteLength > 0xffff_ffff) {
       throw new RangeError("RabbitMQ stream segment record exceeds the supported file record size");
     }
-    const position = (await handle.stat()).size;
+    const partialWrite = this.partialWrites.get(filePath);
+    if (partialWrite !== undefined) {
+      await handle.truncate(partialWrite);
+      this.partialWrites.delete(filePath);
+    }
+    const position = this.segmentSizes.get(filePath) ?? (await handle.stat()).size;
     const frame = Buffer.allocUnsafe(4 + payload.byteLength);
     frame.writeUInt32BE(payload.byteLength, 0);
     payload.copy(frame, 4);
-    await handle.appendFile(frame);
-    await handle.sync();
+    this.unsyncedHandles.add(handle);
+    try {
+      await handle.appendFile(frame);
+    } catch (error) {
+      // Part of the entry may be in the file. Remove it before anything follows it.
+      this.partialWrites.set(filePath, position);
+      throw error;
+    }
+    this.segmentSizes.set(filePath, position + frame.byteLength);
     const queueIndex = this.entryIndexes.get(queueName);
     if (queueIndex === undefined) {
       throw new Error("RabbitMQ stream segment index was not initialized");
@@ -251,6 +282,18 @@ export class RabbitMqStreamSegmentStore {
         messageSizeBytes: storedStreamMessageByteLength(message).toString(),
         messageMetadata: { ...message, body: "" },
       });
+    }
+  }
+
+  /** Resolves when every entry appended so far is on disk. */
+  async sync(): Promise<void> {
+    const handles = [...this.unsyncedHandles];
+    this.unsyncedHandles.clear();
+    try {
+      await Promise.all(handles.map((handle) => handle.datasync()));
+    } catch (error) {
+      for (const handle of handles) this.unsyncedHandles.add(handle);
+      throw error;
     }
   }
 
@@ -330,11 +373,7 @@ export class RabbitMqStreamSegmentStore {
     const removed = new Set(segmentStartOffsets);
     for (const segmentStartOffset of segmentStartOffsets) {
       const filePath = this.segmentPath(queueName, segmentStartOffset);
-      const handle = this.handles.get(filePath);
-      this.handles.delete(filePath);
-      if (handle !== undefined) {
-        await handle.close();
-      }
+      await this.closeSegment(filePath);
       await unlink(filePath).catch((error: unknown) => {
         if (!isErrorCode(error, "ENOENT")) throw error;
       });
@@ -351,12 +390,12 @@ export class RabbitMqStreamSegmentStore {
 
   async deleteQueue(queueName: string): Promise<void> {
     const directory = this.queueDirectory(queueName);
-    for (const [filePath, handle] of this.handles) {
+    for (const filePath of [...this.handles.keys()]) {
       if (path.dirname(filePath) === directory) {
-        this.handles.delete(filePath);
-        await handle.close();
+        await this.closeSegment(filePath);
       }
     }
+    this.syncedQueueDirectories.delete(queueName);
     await rm(directory, { recursive: true, force: true });
     this.entryIndexes.delete(queueName);
     this.indexedQueues.delete(queueName);
@@ -394,9 +433,23 @@ export class RabbitMqStreamSegmentStore {
     }
   }
 
+  private async closeSegment(filePath: string): Promise<void> {
+    const handle = this.handles.get(filePath);
+    this.handles.delete(filePath);
+    this.segmentSizes.delete(filePath);
+    this.partialWrites.delete(filePath);
+    if (handle !== undefined) {
+      this.unsyncedHandles.delete(handle);
+      await handle.close();
+    }
+  }
+
   async close(): Promise<void> {
     const handles = [...this.handles.values()];
     this.handles.clear();
+    this.segmentSizes.clear();
+    this.partialWrites.clear();
+    this.unsyncedHandles.clear();
     await Promise.all(handles.map((handle) => handle.close()));
     this.entryIndexes.clear();
     this.indexedQueues.clear();
@@ -528,6 +581,15 @@ export class RabbitMqJournal implements DurableJournal {
   private handle: FileHandle | undefined;
   private lockToken: string | undefined;
   private byteLength = 0;
+  private checkpointByteLength = 0;
+  private pendingRecords: string[] = [];
+  private pendingBytes = 0;
+  private appendedEvents = 0;
+  private durableEvents = 0;
+  private syncWaiters: JournalSyncWaiter[] = [];
+  private flushOperation: Promise<void> | undefined;
+  private failure: Error | undefined;
+  private nextCheckpointAttemptAt = 0;
   private readonly journalPath: string;
   private readonly lockPath: string;
   private readonly streamSegments: RabbitMqStreamSegmentStore;
@@ -544,27 +606,11 @@ export class RabbitMqJournal implements DurableJournal {
     await mkdir(this.dataDirectory, { recursive: true });
     await this.acquireLock();
     try {
-      const bytes = await readFile(this.journalPath).catch((error: unknown) => {
-        if (isErrorCode(error, "ENOENT")) {
-          return Buffer.alloc(0);
-        }
-        throw error;
+      const replay = new JournalReplay(createEmptySnapshot());
+      const { completeLength, fileLength } = await readJournalLines(this.journalPath, (line) => {
+        replay.apply(decodeJournalRecord(line));
       });
-      const finalNewline = bytes.lastIndexOf(0x0a);
-      const completeLength = finalNewline + 1;
-      const journalBytes = bytes.subarray(0, completeLength);
-      let snapshot = createEmptySnapshot();
-      if (journalBytes.byteLength > 0) {
-        const lines = journalBytes.toString("utf8").split("\n");
-        for (let index = 0; index < lines.length - 1; index += 1) {
-          const line = lines[index];
-          if (line === undefined || line.length === 0) {
-            continue;
-          }
-          const event = decodeJournalRecord(line);
-          snapshot = applyJournalEvent(snapshot, event);
-        }
-      }
+      const snapshot = replay.snapshot();
       await this.streamSegments.cleanupOrphanQueues(snapshot.queues.map((queue) => queue.name));
       this.handle = await open(this.journalPath, "a+", 0o600);
       const directoryHandle = await open(this.dataDirectory, "r");
@@ -574,7 +620,7 @@ export class RabbitMqJournal implements DurableJournal {
         await directoryHandle.close();
       }
       this.byteLength = completeLength;
-      if (bytes.byteLength !== completeLength) {
+      if (fileLength !== completeLength) {
         await this.handle.truncate(completeLength);
         await this.handle.sync();
       }
@@ -586,13 +632,87 @@ export class RabbitMqJournal implements DurableJournal {
   }
 
   async append(event: DurableJournalEvent): Promise<void> {
-    const handle = this.requireHandle();
-    const journalEvent = await this.externalizeStreamEntries(event);
-    const record = encodeJournalRecord(journalEvent);
-    await handle.appendFile(record);
-    await handle.sync();
-    this.byteLength += Buffer.byteLength(record);
-    await this.applyStreamRetention(event);
+    this.requireHandle();
+    this.throwIfFailed();
+    const record = encodeJournalRecord(await this.externalizeStreamEntries(event));
+    this.throwIfFailed();
+    this.pendingRecords.push(record);
+    this.pendingBytes += record.length;
+    this.appendedEvents += 1;
+    this.startFlush();
+    if (removesStreamData(event)) {
+      // Files may only go once the event that makes them unnecessary is on disk.
+      await this.sync();
+      await this.applyStreamRetention(event);
+    } else if (this.pendingBytes >= MAX_PENDING_BYTES) {
+      await this.sync();
+    }
+  }
+
+  async sync(): Promise<void> {
+    this.throwIfFailed();
+    if (this.durableEvents >= this.appendedEvents) return;
+    await new Promise<void>((resolve, reject) => {
+      this.syncWaiters.push({ events: this.appendedEvents, resolve, reject });
+    });
+  }
+
+  private startFlush(): void {
+    if (this.flushOperation !== undefined) return;
+    this.flushOperation = this.flush().finally(() => {
+      this.flushOperation = undefined;
+      if (this.pendingRecords.length > 0 && this.failure === undefined) this.startFlush();
+    });
+  }
+
+  /**
+   * Writes pending events until none are left. Events that arrive during a disk sync are
+   * written together in the next round, so one sync serves all of them. Stream entries are
+   * synced first: the journal never describes an entry that a crash could still lose.
+   */
+  private async flush(): Promise<void> {
+    while (this.pendingRecords.length > 0 && this.failure === undefined) {
+      const bytes = Buffer.from(this.pendingRecords.join(""), "utf8");
+      const events = this.appendedEvents;
+      this.pendingRecords = [];
+      this.pendingBytes = 0;
+      try {
+        const handle = this.requireHandle();
+        await this.streamSegments.sync();
+        await handle.appendFile(bytes);
+        await handle.datasync();
+      } catch (error) {
+        this.fail(error);
+        return;
+      }
+      this.byteLength += bytes.byteLength;
+      this.markDurable(events);
+    }
+  }
+
+  private markDurable(events: number): void {
+    this.durableEvents = events;
+    let covered = 0;
+    while (covered < this.syncWaiters.length && this.syncWaiters[covered]!.events <= events) covered += 1;
+    for (const waiter of this.syncWaiters.splice(0, covered)) waiter.resolve();
+  }
+
+  /**
+   * After a failed write the end of the file is unknown, so nothing more is added to it.
+   * Appends are refused until `checkpoint()` has written the whole state to a new file.
+   */
+  private fail(error: unknown): void {
+    this.failure = new Error(
+      "RabbitMQ journal could not be written: " + (error instanceof Error ? error.message : String(error)),
+      { cause: error },
+    );
+    this.pendingRecords = [];
+    this.pendingBytes = 0;
+    for (const waiter of this.syncWaiters.splice(0)) waiter.reject(this.failure);
+  }
+
+  private throwIfFailed(): void {
+    if (this.failure !== undefined) throw this.failure;
   }
 
   async readStreamEntries(
@@ -631,9 +751,20 @@ export class RabbitMqJournal implements DurableJournal {
     }
   }
 
-  async compactIfNeeded(snapshot: DurableBrokerSnapshot): Promise<void> {
-    if (this.byteLength >= COMPACT_AT_BYTES) {
+  needsCheckpoint(): boolean {
+    return (
+      this.failure !== undefined
+      || this.byteLength >= Math.max(COMPACT_AT_BYTES, this.checkpointByteLength * 2)
+    ) && Date.now() >= this.nextCheckpointAttemptAt;
+  }
+
+  async checkpoint(snapshot: DurableBrokerSnapshot): Promise<void> {
+    try {
       await this.replaceWithCheckpoint(snapshot);
+      this.nextCheckpointAttemptAt = 0;
+    } catch (error) {
+      this.nextCheckpointAttemptAt = Date.now() + CHECKPOINT_RETRY_DELAY_MS;
+      throw error;
     }
   }
 
@@ -646,15 +777,16 @@ export class RabbitMqJournal implements DurableJournal {
     try {
       await this.replaceWithCheckpoint(snapshot);
     } finally {
-      const handle = this.handle;
+      const handle: FileHandle | undefined = this.handle;
       this.handle = undefined;
-      await handle.close();
+      await handle?.close();
       await this.streamSegments.close();
       await this.releaseLock();
     }
   }
 
   async abort(): Promise<void> {
+    await this.flushOperation;
     const handle = this.handle;
     this.handle = undefined;
     if (handle !== undefined) {
@@ -767,33 +899,39 @@ export class RabbitMqJournal implements DurableJournal {
   }
 
   private async replaceWithCheckpoint(snapshot: DurableBrokerSnapshot): Promise<void> {
-    const currentHandle = this.requireHandle();
+    this.requireHandle();
+    await this.flushOperation;
+    // Every event appended up to here is part of the snapshot.
+    const events = this.appendedEvents;
     const temporaryPath = this.journalPath + "." + randomUUID() + ".tmp";
-    const record = encodeJournalRecord({ type: "checkpoint", state: snapshot });
-    const temporaryHandle = await open(temporaryPath, "wx", 0o600);
+    let checkpointByteLength = 0;
     try {
-      await temporaryHandle.writeFile(record);
-      await temporaryHandle.sync();
-    } finally {
-      await temporaryHandle.close();
-    }
-    await currentHandle.close();
-    this.handle = undefined;
-    try {
-      await rename(temporaryPath, this.journalPath);
-      const directoryHandle = await open(this.dataDirectory, "r");
+      await this.streamSegments.sync();
+      const temporaryHandle = await open(temporaryPath, "wx", 0o600);
       try {
-        await directoryHandle.sync();
+        for (const event of checkpointEvents(snapshot)) {
+          const record = Buffer.from(encodeJournalRecord(event), "utf8");
+          await temporaryHandle.appendFile(record);
+          checkpointByteLength += record.byteLength;
+        }
+        await temporaryHandle.sync();
       } finally {
-        await directoryHandle.close();
+        await temporaryHandle.close();
       }
-      this.byteLength = Buffer.byteLength(record);
+      await rename(temporaryPath, this.journalPath);
     } catch (error) {
       await unlink(temporaryPath).catch(() => undefined);
-      this.handle = await open(this.journalPath, "a+", 0o600);
       throw error;
     }
+    const previousHandle = this.handle;
+    this.handle = undefined;
+    await previousHandle?.close().catch(() => undefined);
+    await syncDirectory(this.dataDirectory);
     this.handle = await open(this.journalPath, "a+", 0o600);
+    this.byteLength = checkpointByteLength;
+    this.checkpointByteLength = checkpointByteLength;
+    this.failure = undefined;
+    this.markDurable(events);
   }
 
   private requireHandle(): FileHandle {
@@ -801,6 +939,79 @@ export class RabbitMqJournal implements DurableJournal {
       throw new Error("RabbitMQ journal is not open");
     }
     return this.handle;
+  }
+}
+
+interface JournalSyncWaiter {
+  readonly events: number;
+  readonly resolve: () => void;
+  readonly reject: (error: Error) => void;
+}
+
+function removesStreamData(event: DurableJournalEvent): boolean {
+  if (event.type === "batch") return event.events.some(removesStreamData);
+  return event.type === "queue.delete"
+    || (event.type === "stream.append" && (event.evictedSegmentStartOffsets?.length ?? 0) > 0);
+}
+
+/** Splits a snapshot into records, so that its size is not limited by the longest possible string. */
+function* checkpointEvents(snapshot: DurableBrokerSnapshot): Generator<DurableJournalEvent> {
+  yield {
+    type: "checkpoint",
+    state: { ...snapshot, queues: snapshot.queues.map((queue) => ({ ...queue, messages: [] })) },
+  };
+  for (const queue of snapshot.queues) {
+    let messages: StoredMessage[] = [];
+    let size = 0;
+    for (const message of queue.messages) {
+      messages.push(message);
+      size += message.body.length + message.contentHeader.length + (message.amqp10Message?.length ?? 0) + 256;
+      if (size >= CHECKPOINT_RECORD_BYTES) {
+        yield { type: "messages.publish", queues: [{ queueName: queue.name, messages }] };
+        messages = [];
+        size = 0;
+      }
+    }
+    if (messages.length > 0) {
+      yield { type: "messages.publish", queues: [{ queueName: queue.name, messages }] };
+    }
+  }
+}
+
+/** Reads the complete lines of a journal. Bytes after the last newline are an unfinished write. */
+async function readJournalLines(
+  filePath: string,
+  onLine: (line: string) => void,
+): Promise<{ readonly completeLength: number; readonly fileLength: number }> {
+  let handle: FileHandle;
+  try {
+    handle = await open(filePath, "r");
+  } catch (error) {
+    if (isErrorCode(error, "ENOENT")) return { completeLength: 0, fileLength: 0 };
+    throw error;
+  }
+  try {
+    let fileLength = 0;
+    let completeLength = 0;
+    let partialLine: Buffer[] = [];
+    while (true) {
+      const chunk = Buffer.allocUnsafe(JOURNAL_READ_BYTES);
+      const { bytesRead } = await handle.read(chunk, 0, chunk.byteLength, fileLength);
+      if (bytesRead === 0) return { completeLength, fileLength };
+      const bytes = chunk.subarray(0, bytesRead);
+      let start = 0;
+      for (let end = bytes.indexOf(0x0a); end !== -1; end = bytes.indexOf(0x0a, start)) {
+        const line = Buffer.concat([...partialLine, bytes.subarray(start, end)]);
+        partialLine = [];
+        if (line.byteLength > 0) onLine(line.toString("utf8"));
+        start = end + 1;
+        completeLength = fileLength + start;
+      }
+      if (start < bytesRead) partialLine.push(bytes.subarray(start));
+      fileLength += bytesRead;
+    }
+  } finally {
+    await handle.close();
   }
 }
 
@@ -954,14 +1165,137 @@ export function applyJournalEvent(
   current: DurableBrokerSnapshot,
   event: DurableJournalEvent,
 ): DurableBrokerSnapshot {
-  if (event.type === "batch") {
-    return event.events.reduce((state, item) => applyJournalEvent(state, item), current);
+  const replay = new JournalReplay(cloneSnapshot(current));
+  replay.apply(event);
+  return replay.snapshot();
+}
+
+type JournalMessageMutation = Extract<DurableJournalMutation, {
+  type: "queue.purge" | "stream.append" | `messages.${string}`;
+}>;
+type JournalTopologyMutation = Exclude<DurableJournalMutation, JournalMessageMutation>;
+
+interface ReplayQueue {
+  readonly queue: StoredQueue;
+  readonly messages: Map<string, StoredMessage>;
+}
+
+/**
+ * Applies journal events to a snapshot in place. Messages are indexed by ID while events
+ * are applied, so the time to replay a journal does not grow with the size of the queues.
+ */
+class JournalReplay {
+  private readonly queues = new Map<string, ReplayQueue>();
+
+  constructor(private state: DurableBrokerSnapshot) {}
+
+  apply(event: DurableJournalEvent): void {
+    switch (event.type) {
+      case "batch":
+        for (const item of event.events) this.apply(item);
+        return;
+      case "checkpoint":
+        validateSnapshot(event.state);
+        this.queues.clear();
+        this.state = cloneSnapshot(event.state);
+        return;
+      case "queue.purge":
+      case "stream.append":
+      case "messages.publish":
+      case "messages.deliver":
+      case "messages.update":
+      case "messages.settle":
+        this.applyMessages(event);
+        return;
+      case "queue.declare":
+      case "queue.delete":
+      case "queue.policy":
+        this.storeMessages();
+        applyTopologyEvent(this.state, event);
+        return;
+      default:
+        applyTopologyEvent(this.state, event);
+    }
   }
-  if (event.type === "checkpoint") {
-    validateSnapshot(event.state);
-    return cloneSnapshot(event.state);
+
+  snapshot(): DurableBrokerSnapshot {
+    this.storeMessages();
+    return this.state;
   }
-  const state = cloneSnapshot(current);
+
+  private storeMessages(): void {
+    for (const { queue, messages } of this.queues.values()) queue.messages = [...messages.values()];
+    this.queues.clear();
+  }
+
+  private queue(name: string): ReplayQueue | undefined {
+    const indexed = this.queues.get(name);
+    if (indexed !== undefined) return indexed;
+    const queue = this.state.queues.find((candidate) => candidate.name === name);
+    if (queue === undefined) return undefined;
+    const replayQueue = {
+      queue,
+      messages: new Map(queue.messages.map((message) => [message.id, message])),
+    };
+    this.queues.set(name, replayQueue);
+    return replayQueue;
+  }
+
+  private applyMessages(event: JournalMessageMutation): void {
+    if (event.type === "queue.purge") {
+      const target = this.queue(event.name);
+      for (const id of event.messageIds) target?.messages.delete(id);
+      return;
+    }
+    if (event.type === "stream.append") {
+      const target = this.queue(event.queueName);
+      if (target === undefined) return;
+      if (event.message !== undefined) target.messages.set(event.message.id, { ...event.message });
+      for (const id of event.evictedMessageIds) target.messages.delete(id);
+      target.queue.streamFirstOffset = event.firstOffset;
+      target.queue.streamNextOffset = event.nextOffset;
+      return;
+    }
+    for (const item of event.queues) {
+      const target = this.queue(item.queueName);
+      if (target === undefined) continue;
+      const { queue, messages } = target;
+      if ("messageIds" in item) {
+        if (event.type === "messages.settle") {
+          for (const id of item.messageIds) messages.delete(id);
+          if (queue.pendingDeadLetters !== undefined && queue.pendingDeadLetters.length > 0) {
+            const settled = new Set(item.messageIds);
+            queue.pendingDeadLetters = queue.pendingDeadLetters
+              .filter((pending) => !settled.has(pending.sourceMessageId));
+          }
+          continue;
+        }
+        const updates = new Map(("messages" in item ? item.messages ?? [] : [])
+          .map((message) => [message.id, message]));
+        for (const id of item.messageIds) {
+          const message = messages.get(id);
+          if (message !== undefined) {
+            messages.set(id, { ...(updates.get(id) ?? { ...message, deliveryAttempted: true }) });
+          }
+        }
+        continue;
+      }
+      for (const message of item.messages) {
+        if (event.type === "messages.publish" || messages.has(message.id)) {
+          messages.set(message.id, { ...message });
+        }
+      }
+      if ("pendingDeadLetters" in item && item.pendingDeadLetters !== undefined) {
+        queue.pendingDeadLetters = item.pendingDeadLetters.map((pending) => ({
+          sourceMessageId: pending.sourceMessageId,
+          message: { ...pending.message },
+        }));
+      }
+    }
+  }
+}
+
+function applyTopologyEvent(state: DurableBrokerSnapshot, event: JournalTopologyMutation): void {
   switch (event.type) {
     case "exchange.declare":
       replaceByName(state.exchanges, event.exchange);
@@ -1090,29 +1424,6 @@ export function applyJournalEvent(
       }
       break;
     }
-    case "queue.purge": {
-      const queue = state.queues.find((candidate) => candidate.name === event.name);
-      if (queue !== undefined) {
-        const ids = new Set(event.messageIds);
-        queue.messages = queue.messages.filter((message) => !ids.has(message.id));
-      }
-      break;
-    }
-    case "stream.append": {
-      const queue = state.queues.find((candidate) => candidate.name === event.queueName);
-      if (queue !== undefined) {
-        if (event.message !== undefined) {
-          queue.messages.push({ ...event.message });
-        }
-        const evicted = new Set(event.evictedMessageIds);
-        if (evicted.size > 0) {
-          queue.messages = queue.messages.filter((message) => !evicted.has(message.id));
-        }
-        queue.streamFirstOffset = event.firstOffset;
-        queue.streamNextOffset = event.nextOffset;
-      }
-      break;
-    }
     case "stream.offset.store": {
       assertStoredStreamOffset(event);
       state.streamOffsets ??= [];
@@ -1147,69 +1458,7 @@ export function applyJournalEvent(
       else state.streamPublisherSequences[index] = stored;
       break;
     }
-    case "messages.publish":
-      for (const item of event.queues) {
-        const queue = state.queues.find((candidate) => candidate.name === item.queueName);
-        if (queue !== undefined) {
-          queue.messages.push(...item.messages.map((message) => ({ ...message })));
-        }
-      }
-      break;
-    case "messages.deliver":
-      for (const item of event.queues) {
-        const queue = state.queues.find((candidate) => candidate.name === item.queueName);
-        if (queue !== undefined) {
-          const ids = new Set(item.messageIds);
-          const updates = new Map((item.messages ?? []).map((message) => [message.id, message]));
-          for (let index = 0; index < queue.messages.length; index += 1) {
-            const message = queue.messages[index];
-            if (message !== undefined && ids.has(message.id)) {
-              const update = updates.get(message.id);
-              if (update === undefined) {
-                message.deliveryAttempted = true;
-              } else {
-                queue.messages[index] = { ...update };
-              }
-            }
-          }
-        }
-      }
-      break;
-    case "messages.update":
-      for (const item of event.queues) {
-        const queue = state.queues.find((candidate) => candidate.name === item.queueName);
-        if (queue !== undefined) {
-          const updates = new Map(item.messages.map((message) => [message.id, message]));
-          for (let index = 0; index < queue.messages.length; index += 1) {
-            const message = queue.messages[index];
-            const update = message === undefined ? undefined : updates.get(message.id);
-            if (update !== undefined) {
-              queue.messages[index] = { ...update };
-            }
-          }
-          if (item.pendingDeadLetters !== undefined) {
-            queue.pendingDeadLetters = item.pendingDeadLetters.map((pending) => ({
-              sourceMessageId: pending.sourceMessageId,
-              message: { ...pending.message },
-            }));
-          }
-        }
-      }
-      break;
-    case "messages.settle":
-      for (const item of event.queues) {
-        const queue = state.queues.find((candidate) => candidate.name === item.queueName);
-        if (queue !== undefined) {
-          const ids = new Set(item.messageIds);
-          queue.messages = queue.messages.filter((message) => !ids.has(message.id));
-          queue.pendingDeadLetters = (queue.pendingDeadLetters ?? []).filter((pending) => (
-            !ids.has(pending.sourceMessageId)
-          ));
-        }
-      }
-      break;
   }
-  return state;
 }
 
 function removeAutoDeleteExchanges(

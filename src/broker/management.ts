@@ -1,3 +1,4 @@
+import { RABBITMQ_COMPATIBILITY_VERSION } from "./server-properties.js";
 import { randomUUID, X509Certificate } from "node:crypto";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { isIP } from "node:net";
@@ -42,6 +43,7 @@ import {
   type BrokerState,
   type ExchangeRecord,
   type QueueRecord,
+  readyMessageCount,
 } from "./state.js";
 import type { AmqpBasicProperties } from "../protocol/amqp091/content.js";
 import {
@@ -195,7 +197,6 @@ class ManagementHttpError extends Error {
 }
 
 const MANAGEMENT_CONNECTION_ID = "rabbitmq-management-http-api";
-const RABBITMQ_COMPATIBILITY_VERSION = "4.4.2";
 const MANAGEMENT_BODY_SIZE_LIMIT = 20 * 1024 * 1024;
 const BINDING_BODY_SIZE_LIMIT = 5_000;
 const MANAGEMENT_GET_MAX_MESSAGES = 1_000;
@@ -3300,7 +3301,7 @@ async function sendOverview(
       const unacknowledged = options.unacknowledgedForQueue(virtualHost, queue.name);
       consumerCount += stats.consumerCount;
       messages += stats.messageCount + unacknowledged;
-      messagesReady += queue.queueType === "stream" ? stats.messageCount : queue.messages.length;
+      messagesReady += queue.queueType === "stream" ? stats.messageCount : readyMessageCount(queue);
       messagesUnacknowledged += unacknowledged;
     }
     const exchanges = await broker.listExchanges();
@@ -3332,8 +3333,7 @@ async function sendOverview(
 }
 
 function managementClusterName(options: RabbitMqManagementHandlerOptions): string {
-  const configuredName = options.runtimeParameterStore.getGlobal("cluster_name")?.value;
-  return typeof configuredName === "string" ? configuredName : options.nodeName;
+  return options.runtimeParameterStore.clusterName(options.nodeName);
 }
 
 function relativeNodeMemory(memory: RabbitMqManagementNodeMemory): RabbitMqManagementNodeMemory {
@@ -3367,7 +3367,7 @@ async function sendVirtualHostDetails(
     const stats = await broker.queueStats(queue.name, queue.ownerConnectionId ?? "rabbitmq-management-vhost-read");
     const unacknowledged = options.unacknowledgedForQueue(virtualHost, queue.name);
     messages += stats.messageCount + unacknowledged;
-    messagesReady += queue.queueType === "stream" ? stats.messageCount : queue.messages.length;
+    messagesReady += queue.queueType === "stream" ? stats.messageCount : readyMessageCount(queue);
     messagesUnacknowledged += unacknowledged;
     consumers += stats.consumerCount;
   }
@@ -4893,7 +4893,7 @@ async function describeQueue(
     exclusive: queue.options.exclusive,
     arguments: fieldTableToJson(queue.options.arguments),
     messages: stats.messageCount + unacknowledgedCount,
-    messages_ready: queue.queueType === "stream" ? stats.messageCount : queue.messages.length,
+    messages_ready: queue.queueType === "stream" ? stats.messageCount : readyMessageCount(queue),
     messages_unacknowledged: unacknowledgedCount,
     consumers: stats.consumerCount,
   };

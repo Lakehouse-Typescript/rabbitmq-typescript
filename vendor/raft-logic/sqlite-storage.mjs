@@ -1,5 +1,5 @@
 import { DatabaseSync, backup as sqliteBackup } from 'node:sqlite';
-import { existsSync, mkdirSync, statSync } from 'node:fs';
+import { closeSync, existsSync, fdatasync, mkdirSync, openSync, statSync } from 'node:fs';
 import { dirname } from 'node:path';
 
 /**
@@ -11,7 +11,13 @@ import { dirname } from 'node:path';
  *
  * Notes:
  * - One DB file per node recommended (examples pass ./data/node-{id}.sqlite).
- * - Uses WAL + synchronous=FULL for durability barrier on COMMIT.
+ * - Uses WAL. A Ready that Raft requires to be durable (mustSync) is committed with
+ *   synchronous=NORMAL and then the WAL file is synced on a worker thread before persistReady
+ *   resolves. That is as durable as synchronous=FULL, which does the same sync inside COMMIT,
+ *   but the event loop keeps running. Without a WAL, COMMIT itself is the durability barrier.
+ * - A Ready that need not be durable (such as a new commit index) does not wait for the disk: the
+ *   next durable one also covers it. Co-located application tables are written the same way, and
+ *   can be rebuilt from the entries after a power loss.
  * - Tail replacement on append (delete entries >= first new index, then insert).
  * - Compaction on snapshot (delete entries <= snapshot.index).
  */
@@ -35,6 +41,11 @@ export class SqliteStorage {
     this.onOpen = typeof opts.onOpen === 'function' ? opts.onOpen : null;
 
     this.db = null;
+    this._statements = null;
+    this._syncMode = null;
+    this._usesWal = false;
+    this._walFile = null;
+    this._walSync = null;
     // Promise chain to serialize persistReady calls (defensive, drain loop is sequential)
     this._lock = Promise.resolve();
   }
@@ -61,10 +72,16 @@ export class SqliteStorage {
     };
     db.backup = (toFile) => sqliteBackup(db, toFile);
 
+    // Setting up a new file takes several commits. They need not wait for the disk one by one:
+    // whatever a member promises to others later is synced first, and that covers these as well.
+    if (this.file !== ':memory:') db.pragma('synchronous = NORMAL');
+
     // Durability + performance PRAGMAs
     // Defaults: COMMIT is the durability barrier with synchronous=FULL and WAL.
     db.pragma('journal_mode = WAL');
-    db.pragma('synchronous = FULL');
+    const usesWal = this.file !== ':memory:'
+      && String(db.prepare('PRAGMA journal_mode').get()?.journal_mode).toLowerCase() === 'wal';
+    if (!usesWal) db.pragma('synchronous = FULL');
     db.pragma('wal_autocheckpoint = 1000');
     db.pragma('foreign_keys = ON');
     db.pragma('busy_timeout = 5000');
@@ -85,6 +102,7 @@ export class SqliteStorage {
 
     // Schema
     db.exec(`
+      BEGIN;
       CREATE TABLE IF NOT EXISTS hard_state(
         id INTEGER PRIMARY KEY CHECK (id = 1),
         term INTEGER NOT NULL,
@@ -109,9 +127,12 @@ export class SqliteStorage {
         data BLOB,
         created_at INTEGER NOT NULL
       );
+      COMMIT;
     `);
 
     this.db = db;
+    this._usesWal = this.file !== ':memory:'
+      && String(db.prepare('PRAGMA journal_mode').get()?.journal_mode).toLowerCase() === 'wal';
 
     // Invoke user hook to initialize co-located tables using the same DB file/handle
     try {
@@ -128,7 +149,25 @@ export class SqliteStorage {
     if (this.db) {
       this.db.close();
       this.db = null;
+      this._statements = null;
+      this._syncMode = null;
+      const walFile = this._walFile;
+      this._walFile = null;
+      if (walFile !== null) {
+        // A file must stay open for as long as it is being synced.
+        Promise.resolve(this._walSync).catch(() => undefined).then(() => closeSync(walFile));
+      }
     }
+  }
+
+  /** Resolves when every COMMIT so far is on disk. */
+  _syncWal() {
+    this._walFile ??= openSync(`${this.file}-wal`, 'r+');
+    const walFile = this._walFile;
+    this._walSync = new Promise((resolve, reject) => {
+      fdatasync(walFile, (error) => (error ? reject(error) : resolve()));
+    });
+    return this._walSync;
   }
 
   /**
@@ -271,32 +310,23 @@ export class SqliteStorage {
   async persistReady(_id, ready) {
     const db = this._requireDb();
     // serialize persists defensively
-    this._lock = this._lock.then(() => this._persistReady(db, ready));
+    // After a failure nothing more is accepted: a later sync could succeed without the lost data.
+    this._lock = this._lock.then(async () => {
+      const durable = !ready || ready.mustSync !== false;
+      const syncsWal = durable && this._usesWal && this.synchronous == null && this.pragmas?.synchronous == null;
+      this._setSyncMode(db, durable && !syncsWal ? 'FULL' : 'NORMAL');
+      this._persistReady(db, ready);
+      if (syncsWal) await this._syncWal();
+    });
     return this._lock;
   }
 
   _persistReady(db, ready) {
     const now = Date.now();
 
-    const begin = db.prepare('BEGIN IMMEDIATE');
-    const commit = db.prepare('COMMIT');
-    const rollback = db.prepare('ROLLBACK');
-
-    const delEntriesGte = db.prepare('DELETE FROM entries WHERE idx >= ?');
-    const delEntriesLe = db.prepare('DELETE FROM entries WHERE idx <= ?');
-    const insEntry = db.prepare('INSERT INTO entries (idx, term, etype, data, context) VALUES (?, ?, ?, ?, ?)');
-    const upsertHardState = db.prepare(`
-      INSERT INTO hard_state (id, term, vote, commit_index, updated_at)
-      VALUES (1, ?, ?, ?, ?)
-      ON CONFLICT(id) DO UPDATE
-      SET term = excluded.term, vote = excluded.vote, commit_index = excluded.commit_index, updated_at = excluded.updated_at
-    `);
-    const upsertSnapshot = db.prepare(`
-      INSERT INTO snapshot (id, snap_index, term, conf_state, data, created_at)
-      VALUES (1, ?, ?, ?, ?, ?)
-      ON CONFLICT(id) DO UPDATE
-      SET snap_index = excluded.snap_index, term = excluded.term, conf_state = excluded.conf_state, data = excluded.data, created_at = excluded.created_at
-    `);
+    const {
+      begin, commit, rollback, delEntriesGte, delEntriesLe, insEntry, upsertHardState, upsertSnapshot,
+    } = this._preparedStatements(db);
 
     const b64ToBuf = (b) => (typeof b === 'string' ? Buffer.from(b, 'base64') : null);
 
@@ -347,7 +377,40 @@ export class SqliteStorage {
         // ignore rollback failure
       }
       throw err;
+    } finally {
+      this._setSyncMode(db, 'NORMAL');
     }
+  }
+
+  /** Choose whether COMMIT waits for the disk, unless the host chose a mode for every COMMIT. */
+  _setSyncMode(db, mode) {
+    if (this.synchronous != null || this.pragmas?.synchronous != null || this._syncMode === mode) return;
+    db.exec(`PRAGMA synchronous = ${mode}`);
+    this._syncMode = mode;
+  }
+
+  _preparedStatements(db) {
+    this._statements ??= {
+      begin: db.prepare('BEGIN IMMEDIATE'),
+      commit: db.prepare('COMMIT'),
+      rollback: db.prepare('ROLLBACK'),
+      delEntriesGte: db.prepare('DELETE FROM entries WHERE idx >= ?'),
+      delEntriesLe: db.prepare('DELETE FROM entries WHERE idx <= ?'),
+      insEntry: db.prepare('INSERT INTO entries (idx, term, etype, data, context) VALUES (?, ?, ?, ?, ?)'),
+      upsertHardState: db.prepare(`
+        INSERT INTO hard_state (id, term, vote, commit_index, updated_at)
+        VALUES (1, ?, ?, ?, ?)
+        ON CONFLICT(id) DO UPDATE
+        SET term = excluded.term, vote = excluded.vote, commit_index = excluded.commit_index, updated_at = excluded.updated_at
+      `),
+      upsertSnapshot: db.prepare(`
+        INSERT INTO snapshot (id, snap_index, term, conf_state, data, created_at)
+        VALUES (1, ?, ?, ?, ?, ?)
+        ON CONFLICT(id) DO UPDATE
+        SET snap_index = excluded.snap_index, term = excluded.term, conf_state = excluded.conf_state, data = excluded.data, created_at = excluded.created_at
+      `),
+    };
+    return this._statements;
   }
 }
 

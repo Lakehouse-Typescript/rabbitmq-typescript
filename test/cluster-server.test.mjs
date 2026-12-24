@@ -2238,6 +2238,115 @@ test("replicates quorum queue publishes, claims, settlements, and delayed retrie
   }
 });
 
+test("serves limited quorum queues and streams to AMQP clients of any cluster node", { timeout: 90_000 }, async () => {
+  const dataDirectory = mkdtempSync(join(tmpdir(), "rabbitmq-server-cluster-clients-"));
+  const ports = await allocatePorts(3);
+  const members = ["node-a", "node-b", "node-c"].map((id, index) => ({ id, host: "127.0.0.1", port: ports[index] }));
+  const servers = members.map((member) => createRabbitMqServer({
+    port: 0,
+    dataDirectory: join(dataDirectory, member.id),
+    cluster: { nodeId: member.id, members, secret, tls },
+    onError: () => undefined,
+  }));
+  const connections = [];
+  try {
+    await Promise.all(servers.map((server) => server.listen()));
+    for (const server of servers) {
+      connections.push(await amqplib.connect("amqp://guest:guest@127.0.0.1:" + server.address().port));
+    }
+    const [first, second, third] = await Promise.all(connections.map((connection) => connection.createConfirmChannel()));
+    const consumeAll = async (channel, queue, count, options) => {
+      const bodies = [];
+      const { consumerTag } = await channel.consume(queue, (message) => {
+        bodies.push(message.content.toString());
+        channel.ack(message);
+      }, options);
+      await waitForCondition(() => bodies.length >= count, 20_000);
+      await channel.cancel(consumerTag);
+      return bodies;
+    };
+
+    // Two nodes publish to the full queue at once: the limit holds, and nothing disappears.
+    await first.assertQueue("dropped", { durable: true, arguments: { "x-queue-type": "quorum" } });
+    await first.assertQueue("limited", {
+      durable: true,
+      arguments: {
+        "x-queue-type": "quorum",
+        "x-max-length": 5,
+        "x-dead-letter-exchange": "",
+        "x-dead-letter-routing-key": "dropped",
+      },
+    });
+    for (let index = 0; index < 30; index += 1) {
+      first.sendToQueue("limited", Buffer.from("a" + index), { persistent: true });
+      second.sendToQueue("limited", Buffer.from("b" + index), { persistent: true });
+    }
+    await Promise.all([first.waitForConfirms(), second.waitForConfirms()]);
+    assert.equal((await third.checkQueue("limited")).messageCount, 5);
+    const bodies = [
+      ...await consumeAll(third, "limited", 5),
+      ...await consumeAll(second, "dropped", 55),
+    ];
+    assert.equal(bodies.length, 60);
+    assert.equal(new Set(bodies).size, 60);
+
+    await first.assertQueue("rejecting", {
+      durable: true,
+      arguments: { "x-queue-type": "quorum", "x-max-length": 2, "x-overflow": "reject-publish" },
+    });
+    const confirmed = await Promise.all(Array.from({ length: 6 }, (_, index) => new Promise((resolve) => {
+      second.sendToQueue("rejecting", Buffer.from(String(index)), { persistent: true }, (error) => resolve(error === null));
+    })));
+    assert.deepEqual(confirmed, [true, true, false, false, false, false]);
+
+    // Consumers on every node read a replicated stream from its start.
+    await first.assertQueue("events", { durable: true, arguments: { "x-queue-type": "stream" } });
+    const expected = Array.from({ length: 20 }, (_, index) => "event " + index);
+    for (const body of expected) first.sendToQueue("events", Buffer.from(body), { persistent: true });
+    await first.waitForConfirms();
+    for (const channel of [second, third]) {
+      await channel.prefetch(10);
+      assert.deepEqual(
+        await consumeAll(channel, "events", expected.length, { arguments: { "x-stream-offset": "first" } }),
+        expected,
+      );
+    }
+  } finally {
+    await Promise.allSettled(connections.map((connection) => connection.close()));
+    await Promise.allSettled(servers.map((server) => server.close()));
+    rmSync(dataDirectory, { recursive: true, force: true });
+  }
+});
+
+test("lets a cluster node wait for a majority of the members", { timeout: 60_000 }, async () => {
+  const dataDirectory = mkdtempSync(join(tmpdir(), "rabbitmq-server-cluster-wait-"));
+  const ports = await allocatePorts(3);
+  const members = ["node-a", "node-b", "node-c"].map((id, index) => ({ id, host: "127.0.0.1", port: ports[index] }));
+  const makeServer = (member, startTimeoutMs) => createRabbitMqServer({
+    port: 0,
+    dataDirectory: join(dataDirectory, member.id),
+    cluster: { nodeId: member.id, members, secret, tls, ...(startTimeoutMs === undefined ? {} : { startTimeoutMs }) },
+    onError: () => undefined,
+  });
+  let servers = [];
+  try {
+    const impatient = makeServer(members[0], 500);
+    servers = [impatient];
+    await assert.rejects(impatient.listen(), /majority of the cluster members is not available/);
+    await impatient.close();
+
+    servers = members.slice(0, 2).map((member) => makeServer(member));
+    let listening = false;
+    const waiting = servers[0].listen().then(() => { listening = true; });
+    await new Promise((resolve) => setTimeout(resolve, 1_000));
+    assert.equal(listening, false);
+    await Promise.all([waiting, servers[1].listen()]);
+  } finally {
+    await Promise.allSettled(servers.map((server) => server.close()));
+    rmSync(dataDirectory, { recursive: true, force: true });
+  }
+});
+
 test("replicates pending quorum dead letters until a clustered target accepts them", { timeout: 120_000 }, async () => {
   const dataDirectory = mkdtempSync(join(tmpdir(), "rabbitmq-server-cluster-dead-letter-"));
   const ports = await allocatePorts(3);

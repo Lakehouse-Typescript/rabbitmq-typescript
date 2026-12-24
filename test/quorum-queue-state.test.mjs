@@ -898,6 +898,123 @@ function command(value) {
   return encodeQuorumQueueCommand(value);
 }
 
+test("applies length limits to published messages on every replica", () => {
+  const publish = (state, id, limit, text = "x") => (
+    state.apply(command({ version: 1, type: "publish", message: makeMessage(id, text), limit }))
+  );
+  const readyIds = (state) => state.snapshot().readyMessages.map(({ id }) => id);
+
+  const dropping = new QuorumQueueStateMachine();
+  const dropHead = { count: "2", overflow: "drop-head", returnDropped: true };
+  assert.equal(publish(dropping, "first", dropHead).dropped, undefined);
+  publish(dropping, "second", dropHead);
+  assert.deepEqual(publish(dropping, "third", dropHead).dropped.map(({ id }) => id), ["first"]);
+  assert.deepEqual(readyIds(dropping), ["second", "third"]);
+  // A message that a consumer holds does not count, and is never dropped.
+  dropping.apply(command({ version: 1, type: "claim", consumerId: "consumer" }));
+  publish(dropping, "fourth", dropHead);
+  assert.deepEqual(readyIds(dropping), ["third", "fourth"]);
+  assert.equal(dropping.unacknowledgedCount, 1);
+  assert.equal(publish(dropping, "fifth", { count: "2", overflow: "drop-head" }).dropped, undefined);
+  assert.deepEqual(readyIds(dropping), ["fourth", "fifth"]);
+
+  const rejecting = new QuorumQueueStateMachine();
+  const reject = { count: "1", overflow: "reject-publish" };
+  assert.equal(publish(rejecting, "first", reject).rejected, undefined);
+  assert.equal(publish(rejecting, "second", reject).rejected, true);
+  assert.deepEqual(readyIds(rejecting), ["first"]);
+
+  const sized = new QuorumQueueStateMachine();
+  const bytes = { bytes: "10", overflow: "drop-head", returnDropped: true };
+  publish(sized, "first", bytes, "1234");
+  publish(sized, "second", bytes, "123456");
+  assert.deepEqual(publish(sized, "third", bytes, "12345").dropped.map(({ id }) => id), ["first", "second"]);
+  const claimed = sized.apply(command({ version: 1, type: "claim", consumerId: "consumer" }));
+  publish(sized, "fourth", bytes, "1234567890");
+  assert.deepEqual(readyIds(sized), ["fourth"]);
+  sized.apply(command({
+    version: 1,
+    type: "settle",
+    consumerId: "consumer",
+    deliveryIds: [claimed.deliveryId],
+    requeue: true,
+    deliveryFailed: false,
+  }));
+  assert.deepEqual(publish(sized, "fifth", bytes, "12345").dropped.map(({ id }) => id), ["third", "fourth"]);
+
+  assert.throws(() => publish(sized, "sixth", { count: "-1", overflow: "drop-head" }), /invalid/);
+  assert.throws(() => publish(sized, "sixth", { count: "1", overflow: "drop-tail" }), /invalid/);
+});
+
+test("claims several quorum messages with one command", () => {
+  const state = new QuorumQueueStateMachine();
+  const claim = (count) => state.apply(command({ version: 1, type: "claim", consumerId: "consumer", count }));
+  assert.deepEqual(claim(5), []);
+  for (let index = 0; index < 7; index += 1) {
+    state.apply(command({ version: 1, type: "publish", message: makeMessage("message-" + index, "x") }));
+  }
+  assert.deepEqual(claim(3).map(({ message }) => message.id), ["message-0", "message-1", "message-2"]);
+  assert.deepEqual(claim(10).map(({ message }) => message.id), ["message-3", "message-4", "message-5", "message-6"]);
+  assert.equal(state.unacknowledgedCount, 7);
+  assert.throws(() => claim(0), /invalid/i);
+});
+
+test("describes quorum queue changes so that a copy matches the snapshot", () => {
+  // A fixed sequence of pseudo-random numbers keeps a failure repeatable.
+  let seed = 20_261_224;
+  const random = (limit) => {
+    seed = (Math.imul(seed, 1_103_515_245) + 12_345) >>> 0;
+    return (seed >>> 8) % limit;
+  };
+  const state = new QuorumQueueStateMachine();
+  const deliveries = [];
+  let copy = [];
+  let tracked = 0;
+  state.takeChanges();
+  for (let step = 0; step < 4_000; step += 1) {
+    const choice = random(10);
+    if (choice < 5) {
+      const limit = random(3) === 0 ? { count: "20", bytes: "90", overflow: "drop-head" } : undefined;
+      state.apply(command({
+        version: 1,
+        type: "publish",
+        message: makeMessage("message-" + step, "x".repeat(random(9)), random(3) * 4),
+        ...(limit === undefined ? {} : { limit }),
+      }));
+    } else if (choice < 8) {
+      const claimed = state.apply(command({
+        version: 1,
+        type: "claim",
+        consumerId: "consumer",
+        count: 1 + random(3),
+      }));
+      deliveries.push(...claimed.map(({ deliveryId }) => deliveryId));
+    } else if (deliveries.length > 0) {
+      state.apply(command({
+        version: 1,
+        type: "settle",
+        consumerId: "consumer",
+        deliveryIds: deliveries.splice(random(deliveries.length), 1 + random(2)),
+        requeue: random(3) === 0,
+        deliveryFailed: false,
+      }));
+    }
+    const changes = state.takeChanges();
+    const ready = state.snapshot().readyMessages;
+    if (changes === undefined) {
+      copy = ready.map(({ id }) => id);
+      continue;
+    }
+    tracked += changes.length;
+    for (const change of changes) {
+      if (change.type === "ready") copy.splice(change.index, 0, change.message.id);
+      else if (change.type !== "removed") assert.equal(copy.shift(), change.message.id);
+    }
+    assert.deepEqual(copy, ready.map(({ id }) => id), "step " + step);
+  }
+  assert.ok(tracked > 2_000);
+});
+
 function makeMessage(id, text, priority) {
   return encodeStoredMessage({
     id,

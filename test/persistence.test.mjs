@@ -4,7 +4,9 @@ import { appendFileSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSyn
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import { OrderedReplies } from "../dist/broker/ordered-replies.js";
 import { applyJournalEvent, createEmptySnapshot, RabbitMqJournal } from "../dist/broker/persistence.js";
+import { BrokerState } from "../dist/broker/state.js";
 
 function temporaryDirectory() {
   return mkdtempSync(join(tmpdir(), "rabbitmq-journal-"));
@@ -145,6 +147,139 @@ test("checks journal integrity and releases the data directory lock after errors
   } finally {
     rmSync(dataDirectory, { recursive: true, force: true });
   }
+});
+
+test("recovers from a failed journal write with a checkpoint", async () => {
+  const dataDirectory = temporaryDirectory();
+  try {
+    const journal = new RabbitMqJournal(dataDirectory);
+    let state = await journal.open();
+    await journal.append(exchangeEvent("before"));
+    await journal.sync();
+    state = applyJournalEvent(state, exchangeEvent("before"));
+
+    // The disk refuses one write.
+    const { handle } = journal;
+    journal.handle = {
+      appendFile: async () => { throw new Error("no space left on device"); },
+      close: () => handle.close(),
+    };
+    await journal.append(exchangeEvent("refused"));
+    await assert.rejects(journal.sync(), /no space left on device/);
+    await assert.rejects(journal.append(exchangeEvent("refused-too")), /no space left on device/);
+    assert.equal(journal.needsCheckpoint(), true);
+
+    await journal.checkpoint(state);
+    await journal.append(exchangeEvent("after"));
+    await journal.sync();
+    await journal.abort();
+
+    const reopened = new RabbitMqJournal(dataDirectory);
+    const recovered = await reopened.open();
+    assert.deepEqual(recovered.exchanges.map(({ name }) => name).sort(), ["after", "before"]);
+    await reopened.abort();
+  } finally {
+    rmSync(dataDirectory, { recursive: true, force: true });
+  }
+});
+
+test("restores a checkpoint whose messages are spread over several records", async () => {
+  const dataDirectory = temporaryDirectory();
+  try {
+    const journal = new RabbitMqJournal(dataDirectory);
+    const messages = Array.from({ length: 40 }, (_, index) => ({
+      id: "message-" + index,
+      exchange: "",
+      routingKey: "large",
+      body: Buffer.alloc(100_000, index).toString("base64"),
+      contentHeader: "",
+      redelivered: false,
+      deliveryAttempted: false,
+    }));
+    const empty = await journal.open();
+    const state = applyJournalEvent(empty, {
+      type: "queue.declare",
+      queue: {
+        name: "large",
+        durable: true,
+        exclusive: false,
+        autoDelete: false,
+        arguments: "AAAAAA==",
+        messages: [],
+      },
+    });
+    await journal.close({ ...state, queues: state.queues.map((queue) => ({ ...queue, messages })) });
+    const lines = readFileSync(join(dataDirectory, "rabbitmq-typescript.journal"), "utf8").trim().split("\n");
+    assert.ok(lines.length > 3);
+
+    const reopened = new RabbitMqJournal(dataDirectory);
+    const recovered = await reopened.open();
+    assert.deepEqual(recovered.queues[0].messages, messages);
+    await reopened.abort();
+  } finally {
+    rmSync(dataDirectory, { recursive: true, force: true });
+  }
+});
+
+test("reports a message as stored only after the disk sync", async () => {
+  const broker = new BrokerState();
+  let finishSync;
+  await broker.attachJournal({
+    append: async () => undefined,
+    sync: () => new Promise((resolve, reject) => { finishSync = { resolve, reject }; }),
+    needsCheckpoint: () => false,
+    checkpoint: async () => undefined,
+  });
+  const declared = broker.declareQueue(
+    "synced",
+    { durable: true, exclusive: false, autoDelete: false, arguments: [] },
+    "owner",
+    false,
+  );
+  while (finishSync === undefined) await new Promise((resolve) => setImmediate(resolve));
+  finishSync.resolve();
+  await declared;
+
+  const publish = (id) => broker.publish("", "synced", {
+    id,
+    body: Buffer.from(id),
+    properties: { deliveryMode: 2 },
+    exchange: "",
+    routingKey: "synced",
+    redelivered: false,
+    deliveryAttempted: false,
+  }, undefined, undefined, { deferPersistence: true });
+  const first = await publish("first");
+  let stored = false;
+  void first.persisted.then(() => { stored = true; });
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.equal(stored, false);
+  finishSync.resolve();
+  assert.deepEqual(await first.persisted, { rejected: false });
+
+  const second = await publish("second");
+  finishSync.reject(new Error("disk failure"));
+  await assert.rejects(second.persisted, /disk failure/);
+});
+
+test("sends publisher replies in order once each message is stored", async () => {
+  const errors = [];
+  const replies = new OrderedReplies((error) => errors.push(error.message));
+  const sent = [];
+  let storeFirst;
+  const first = new Promise((resolve) => { storeFirst = resolve; });
+  await replies.send(first, async (failure, result) => { sent.push(["first", failure, result]); });
+  await replies.send(Promise.reject(new Error("lost")), async (failure) => { sent.push(["second", failure.message]); });
+  await replies.send(undefined, async () => { sent.push(["third"]); });
+  await replies.send(undefined, async () => { throw new Error("connection is gone"); });
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.deepEqual(sent, []);
+  storeFirst({ rejected: true });
+  await replies.drain();
+  assert.deepEqual(sent, [["first", undefined, { rejected: true }], ["second", "lost"], ["third"]]);
+  assert.deepEqual(errors, ["connection is gone"]);
+  await replies.send(undefined, async () => { sent.push(["fourth"]); });
+  assert.deepEqual(sent.at(-1), ["fourth"]);
 });
 
 test("prevents concurrent brokers from opening the same data directory", async () => {

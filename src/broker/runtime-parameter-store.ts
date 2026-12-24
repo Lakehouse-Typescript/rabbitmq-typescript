@@ -202,6 +202,12 @@ export class RabbitMqRuntimeParameterStore {
       .sort((left, right) => compareStrings(left.name, right.name));
   }
 
+  /** Configured cluster display name, or the node name until one is set. */
+  clusterName(nodeName: string): string {
+    const configured = this.getGlobal("cluster_name")?.value;
+    return typeof configured === "string" ? configured : nodeName;
+  }
+
   getGlobal(name: string): RabbitMqGlobalRuntimeParameter | undefined {
     const parameter = this.snapshot.globalParameters.find((candidate) => candidate.name === name);
     return parameter === undefined ? undefined : copyGlobalParameter(parameter);

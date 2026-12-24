@@ -57,12 +57,30 @@ export type RabbitMqStreamQueueCommand =
     };
     readonly message: StoredMessage;
   }
+  /** Changes nothing and returns the position. Once it is applied, so is everything accepted before it. */
+  | { readonly version: 1; readonly type: "barrier" }
   | { readonly version: 1; readonly type: "inspect" };
 
 interface StreamSegment {
   readonly startOffset: bigint;
   readonly entries: RabbitMqStreamEntry[];
   bytes: bigint;
+}
+
+/** What rollover and retention need to know about a segment. */
+interface StreamSegmentSummary {
+  readonly startOffset: bigint;
+  readonly firstTimestampMs: bigint;
+  readonly messageIds: () => string[];
+  bytes: bigint;
+}
+
+export interface RabbitMqStreamAppendStep {
+  readonly entry: RabbitMqStreamEntry;
+  readonly firstOffset: bigint;
+  readonly nextOffset: bigint;
+  readonly evictedSegmentStartOffsets: readonly bigint[];
+  readonly evictedMessageIds: readonly string[];
 }
 
 export class RabbitMqStreamQueueStateMachine {
@@ -212,8 +230,29 @@ export class RabbitMqStreamQueueStateMachine {
     this.nextOffsetValue = nextOffset;
   }
 
-  apply(commandBytes: Buffer): RabbitMqRaftAppliedValue {
-    const command = decodeRabbitMqStreamQueueCommand(commandBytes);
+  /** Takes over the position of a stream whose entries are kept by other nodes. */
+  followPosition(position: Pick<RabbitMqStreamQueueSnapshot, "firstOffset" | "nextOffset" | "publisherSequences">): void {
+    const sequences = position.publisherSequences?.map(({ reference, publishingId }) => (
+      [reference, parseUint64(publishingId, "stream publisher publishing ID")] as const
+    ));
+    const known = sequences ?? [...this.publisherSequences];
+    this.restoreOffsets(position.firstOffset, position.nextOffset);
+    for (const [reference, publishingId] of known) this.publisherSequences.set(reference, publishingId);
+  }
+
+  apply(encodedCommand: Buffer | RabbitMqStreamQueueCommand): RabbitMqRaftAppliedValue {
+    const command = Buffer.isBuffer(encodedCommand)
+      ? decodeRabbitMqStreamQueueCommand(encodedCommand)
+      : encodedCommand;
+    if (command.type === "barrier") {
+      return {
+        ok: true,
+        firstOffset: this.firstOffsetValue.toString(),
+        nextOffset: this.nextOffsetValue.toString(),
+        publisherSequences: [...this.publisherSequences]
+          .map(([reference, publishingId]) => ({ reference, publishingId: publishingId.toString() })),
+      };
+    }
     if (command.type === "inspect") {
       return { ok: true, snapshot: this.snapshot() as unknown as RabbitMqRaftAppliedValue };
     }
@@ -240,10 +279,7 @@ export class RabbitMqStreamQueueStateMachine {
         message: "RabbitMQ stream append offset does not match the next stream offset",
       };
     }
-    const retainedBefore = new Set(this.segments.flatMap((segment) => (
-      segment.entries.map((entry) => entry.message.id)
-    )));
-    this.append({
+    const { evictedMessageIds } = this.append({
       offset,
       timestampMs,
       segmentStartOffset: command.segmentStartOffset === undefined
@@ -258,15 +294,12 @@ export class RabbitMqStreamQueueStateMachine {
     if (command.publisher !== undefined && publishingId !== undefined) {
       this.publisherSequences.set(command.publisher.reference, publishingId);
     }
-    const retainedAfter = new Set(this.segments.flatMap((segment) => (
-      segment.entries.map((entry) => entry.message.id)
-    )));
     return {
       ok: true,
       offset: offset.toString(),
       firstOffset: this.firstOffsetValue.toString(),
       nextOffset: this.nextOffsetValue.toString(),
-      evictedMessageIds: [...retainedBefore].filter((messageId) => !retainedAfter.has(messageId)),
+      evictedMessageIds,
       ...(publishingId === undefined ? {} : { publishingId: publishingId.toString() }),
     };
   }
@@ -297,7 +330,7 @@ export class RabbitMqStreamQueueStateMachine {
       return this.nextOffsetValue;
     }
     if (spec.type === "last") {
-      return this.segments.at(-1)?.entries.at(-1)?.offset ?? this.nextOffsetValue;
+      return this.lastEntry()?.offset ?? this.nextOffsetValue;
     }
     if (spec.type === "offset") {
       return spec.value < this.firstOffsetValue
@@ -318,20 +351,31 @@ export class RabbitMqStreamQueueStateMachine {
 
   readAtOrAfter(offset: bigint): RabbitMqStreamEntry | undefined {
     const effectiveOffset = offset < this.firstOffsetValue ? this.firstOffsetValue : offset;
-    for (const segment of this.segments) {
-      for (const entry of segment.entries) {
-        if (entry.offset >= effectiveOffset) {
-          return {
-            offset: entry.offset,
-            timestampMs: entry.timestampMs,
-            segmentStartOffset: entry.segmentStartOffset,
-            ...(entry.messageSizeBytes === undefined ? {} : { messageSizeBytes: entry.messageSizeBytes }),
-            message: { ...entry.message },
-          };
-        }
-      }
+    let lower = 0;
+    let upper = this.segments.length;
+    while (lower < upper) {
+      const index = Math.floor((lower + upper) / 2);
+      if (this.segments[index]!.startOffset <= effectiveOffset) lower = index + 1;
+      else upper = index;
     }
-    return undefined;
+    // Offsets are contiguous, so the position inside a segment follows from the offset.
+    const segment = this.segments[lower - 1];
+    const entry = segment?.entries[Number(effectiveOffset - segment.startOffset)]
+      ?? this.segments[lower]?.entries[0];
+    return entry === undefined ? undefined : { ...entry, message: { ...entry.message } };
+  }
+
+  lastEntry(): RabbitMqStreamEntry | undefined {
+    return this.segments.at(-1)?.entries.at(-1);
+  }
+
+  /** Forgets the body of the newest entry, for streams that keep bodies in segment files. */
+  discardLastMessageBody(): void {
+    const entries = this.segments.at(-1)?.entries;
+    const entry = entries?.at(-1);
+    if (entries !== undefined && entry !== undefined) {
+      entries[entries.length - 1] = { ...entry, message: { ...entry.message, body: "" } };
+    }
   }
 
   discardMessageBodies(): void {
@@ -348,54 +392,78 @@ export class RabbitMqStreamQueueStateMachine {
     }
   }
 
+  /** Works out what appending these messages would do, without changing the stream. */
   previewAppend(
     messages: readonly { readonly message: StoredMessage; readonly timestampMs: bigint }[],
-  ): {
-    readonly entries: readonly RabbitMqStreamEntry[];
-    readonly steps: readonly {
-      readonly entry: RabbitMqStreamEntry;
-      readonly snapshot: RabbitMqStreamQueueSnapshot;
-      readonly evictedSegmentStartOffsets: readonly bigint[];
-      readonly evictedMessageIds: readonly string[];
-    }[];
-    readonly snapshot: RabbitMqStreamQueueSnapshot;
-  } {
-    const copy = new RabbitMqStreamQueueStateMachine(this.options);
-    copy.restore(this.snapshot());
-    const entries: RabbitMqStreamEntry[] = [];
-    const steps: Array<{
-      readonly entry: RabbitMqStreamEntry;
-      readonly snapshot: RabbitMqStreamQueueSnapshot;
-      readonly evictedSegmentStartOffsets: readonly bigint[];
-      readonly evictedMessageIds: readonly string[];
-    }> = [];
+  ): readonly RabbitMqStreamAppendStep[] {
+    const segments = this.segments.map((segment) => summarizeSegment(segment));
+    const steps: RabbitMqStreamAppendStep[] = [];
+    let firstOffset = this.firstOffsetValue;
+    let offset = this.nextOffsetValue;
     for (const { message, timestampMs } of messages) {
-      const retainedBefore = new Set(copy.snapshot().entries.map((entry) => entry.message.id));
-      const segmentsBefore = new Set(copy.segments.map((segment) => segment.startOffset));
-      const entry = copy.appendLocal(message, timestampMs);
-      const snapshot = copy.snapshot();
-      const retainedAfter = new Set(snapshot.entries.map((item) => item.message.id));
-      entries.push(entry);
+      const storedMessage = {
+        ...message,
+        streamOffset: offset.toString(),
+        streamTimestampMs: timestampMs.toString(),
+      };
+      const messageSizeBytes = storedMessageByteLength(storedMessage);
+      let segment = segments.at(-1);
+      let evicted: StreamSegmentSummary[] = [];
+      if (segment === undefined || this.exceedsSegment(segment, messageSizeBytes)) {
+        const messageIds: string[] = [];
+        segment = { startOffset: offset, firstTimestampMs: timestampMs, messageIds: () => messageIds, bytes: 0n };
+        segments.push(segment);
+        segment.bytes += messageSizeBytes;
+        messageIds.push(storedMessage.id);
+        evicted = segments.splice(0, this.evictedSegmentCount(segments, timestampMs));
+        firstOffset = segments[0]!.startOffset;
+      } else {
+        const { messageIds } = segment;
+        segments[segments.length - 1] = {
+          ...segment,
+          bytes: segment.bytes + messageSizeBytes,
+          messageIds: () => [...messageIds(), storedMessage.id],
+        };
+      }
       steps.push({
-        entry,
-        snapshot,
-        evictedSegmentStartOffsets: [...segmentsBefore].filter((startOffset) => (
-          !copy.segments.some((segment) => segment.startOffset === startOffset)
-        )),
-        evictedMessageIds: [...retainedBefore].filter((messageId) => !retainedAfter.has(messageId)),
+        entry: {
+          offset,
+          timestampMs,
+          segmentStartOffset: segment.startOffset,
+          messageSizeBytes,
+          message: storedMessage,
+        },
+        firstOffset,
+        nextOffset: offset + 1n,
+        evictedSegmentStartOffsets: evicted.map((item) => item.startOffset),
+        evictedMessageIds: evicted.flatMap((item) => item.messageIds()),
       });
+      offset += 1n;
     }
-    return { entries, steps, snapshot: copy.snapshot() };
+    return steps;
   }
 
   private append(entry: RabbitMqStreamEntry): {
     readonly entry: RabbitMqStreamEntry;
-    readonly evictedSegmentStartOffsets: readonly bigint[];
+    readonly evictedMessageIds: string[];
   } {
     const { entry: storedEntry, segmentRolledOver } = this.addToSegment(entry);
     this.nextOffsetValue += 1n;
-    const evictedSegmentStartOffsets = segmentRolledOver ? this.retain(entry.timestampMs) : [];
-    return { entry: storedEntry, evictedSegmentStartOffsets };
+    const evicted = segmentRolledOver
+      ? this.segments.splice(0, this.evictedSegmentCount(
+        this.segments.map((segment) => summarizeSegment(segment)),
+        entry.timestampMs,
+      ))
+      : [];
+    this.firstOffsetValue = this.segments[0]?.startOffset ?? this.nextOffsetValue;
+    return {
+      entry: storedEntry,
+      evictedMessageIds: evicted.flatMap((segment) => segment.entries.map((item) => item.message.id)),
+    };
+  }
+
+  private exceedsSegment(segment: Pick<StreamSegmentSummary, "bytes">, messageBytes: bigint): boolean {
+    return segment.bytes + messageBytes > this.options.maxSegmentSizeBytes;
   }
 
   private addToSegment(entry: RabbitMqStreamEntry): {
@@ -404,10 +472,7 @@ export class RabbitMqStreamQueueStateMachine {
   } {
     const messageBytes = entry.messageSizeBytes ?? storedMessageByteLength(entry.message);
     let segment = this.segments.at(-1);
-    const segmentRolledOver = segment === undefined || (
-      segment.entries.length > 0
-      && segment.bytes + messageBytes > this.options.maxSegmentSizeBytes
-    );
+    const segmentRolledOver = segment === undefined || this.exceedsSegment(segment, messageBytes);
     if (segmentRolledOver) {
       segment = { startOffset: entry.offset, entries: [], bytes: 0n };
       this.segments.push(segment);
@@ -425,29 +490,33 @@ export class RabbitMqStreamQueueStateMachine {
     return { entry: storedEntry, segmentRolledOver };
   }
 
-  private retain(nowMs: bigint): bigint[] {
-    let retainedBytes = this.segments.reduce((sum, segment) => sum + segment.bytes, 0n);
-    const evictedSegmentStartOffsets: bigint[] = [];
-    while (this.segments.length > 1) {
-      const oldest = this.segments[0];
-      if (oldest === undefined) {
-        break;
-      }
+  /** How many of the oldest segments the retention limits remove. The newest one always stays. */
+  private evictedSegmentCount(segments: readonly StreamSegmentSummary[], nowMs: bigint): number {
+    let retainedBytes = segments.reduce((sum, segment) => sum + segment.bytes, 0n);
+    let evicted = 0;
+    while (segments.length - evicted > 1) {
+      const oldest = segments[evicted]!;
       const agedOut = this.options.maxAgeMs !== undefined
-        && oldest.entries[0]!.timestampMs + this.options.maxAgeMs <= nowMs;
+        && oldest.firstTimestampMs + this.options.maxAgeMs <= nowMs;
       const tooLarge = this.options.maxLengthBytes !== undefined
         && retainedBytes > this.options.maxLengthBytes;
       if (!agedOut && !tooLarge) {
         break;
       }
-      this.segments.shift();
       retainedBytes -= oldest.bytes;
-      evictedSegmentStartOffsets.push(oldest.startOffset);
+      evicted += 1;
     }
-    this.firstOffsetValue = this.segments[0]?.entries[0]?.offset ?? this.nextOffsetValue;
-    return evictedSegmentStartOffsets;
+    return evicted;
   }
+}
 
+function summarizeSegment(segment: StreamSegment): StreamSegmentSummary {
+  return {
+    startOffset: segment.startOffset,
+    firstTimestampMs: segment.entries[0]!.timestampMs,
+    messageIds: () => segment.entries.map((entry) => entry.message.id),
+    bytes: segment.bytes,
+  };
 }
 
 export { RabbitMqStreamQueueStateMachineError } from '../error-definitions.js';
@@ -456,7 +525,7 @@ export function encodeRabbitMqStreamQueueCommand(command: RabbitMqStreamQueueCom
   return Buffer.from(JSON.stringify(command), "utf8");
 }
 
-function decodeRabbitMqStreamQueueCommand(bytes: Buffer): RabbitMqStreamQueueCommand {
+export function decodeRabbitMqStreamQueueCommand(bytes: Buffer): RabbitMqStreamQueueCommand {
   let value: unknown;
   try {
     value = JSON.parse(bytes.toString("utf8")) as unknown;
@@ -466,8 +535,8 @@ function decodeRabbitMqStreamQueueCommand(bytes: Buffer): RabbitMqStreamQueueCom
   if (!isRecord(value) || value.version !== COMMAND_VERSION || typeof value.type !== "string") {
     throw new RabbitMqStreamQueueStateMachineError("RabbitMQ stream command has an unsupported version or shape");
   }
-  if (value.type === "inspect") {
-    return { version: 1, type: "inspect" };
+  if (value.type === "inspect" || value.type === "barrier") {
+    return { version: 1, type: value.type };
   }
   if (
     value.type !== "append"

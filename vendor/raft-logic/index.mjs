@@ -18,6 +18,13 @@ function roleFromState(raft_state) {
   }
 }
 
+function proposalBytes(data) {
+  if (data instanceof Uint8Array) return data;
+  if (typeof data === 'string') return new TextEncoder().encode(data);
+  if (data instanceof ArrayBuffer) return new Uint8Array(data);
+  throw new Error('propose(data) expects Uint8Array | ArrayBuffer | string');
+}
+
 /**
  * Plain ES6 Raft SDK around the raft-wasm exports.
  * - Pluggable transport: object with async send(fromId, msgs)
@@ -72,6 +79,8 @@ export class RaftNode {
     this._handle = null;
     this._tickTimer = null;
     this._running = false;
+    this._draining = false;
+    this._drainAgain = false;
     this._tickBound = this._tick.bind(this);
 
     // Internal state cache for observability and synchronization
@@ -346,6 +355,16 @@ export class RaftNode {
    */
   async propose(data) {
     if (!this._running || this._handle == null) return;
+    const [error] = await this.proposeMany([data]);
+    if (error) throw error;
+  }
+
+  /**
+   * Propose several entries and write them to storage in one go.
+   * Resolves with one item per entry: undefined when it was accepted, otherwise the error that refused it.
+   */
+  async proposeMany(items) {
+    if (!this._running || this._handle == null) throw new Error('Not running');
     const wasm = wasmReady();
 
     if (this._isApplying) {
@@ -361,21 +380,20 @@ export class RaftNode {
       throw new NotLeaderError(this._term, this._lead || null, hint);
     }
 
-    let bytes;
-    if (data instanceof Uint8Array) {
-      bytes = data;
-    } else if (typeof data === 'string') {
-      bytes = new TextEncoder().encode(data);
-    } else if (data instanceof ArrayBuffer) {
-      bytes = new Uint8Array(data);
-    } else {
-      throw new Error('propose(data) expects Uint8Array | ArrayBuffer | string');
+    const payloads = items.map(proposalBytes);
+    const errors = [];
+    for (const bytes of payloads) {
+      try {
+        await wasm.propose(this._handle, bytes);
+        errors.push(undefined);
+        try { this.metrics?.onPropose && this.metrics.onPropose(); } catch {}
+      } catch (error) {
+        errors.push(error instanceof Error ? error : new Error(String(error)));
+      }
     }
-
-    await wasm.propose(this._handle, bytes);
-    try { this.metrics?.onPropose && this.metrics.onPropose(); } catch {}
     // Drain immediately to persist and commit faster (especially single-node)
     await this._drainReady();
+    return errors;
   }
 
   /** Add a voting member through a replicated Raft configuration change. */
@@ -907,6 +925,31 @@ export class RaftNode {
    */
   async step(msg) {
     if (!this._running || this._handle == null) return;
+    await this._receive(msg);
+    // Optionally process readies immediately after an inbound message
+    await this._drainReady();
+  }
+
+  /**
+   * Step several incoming raft messages and write their effects to storage in one go.
+   * Resolves with one item per message: undefined when it was accepted, otherwise the error that refused it.
+   */
+  async stepMany(msgs) {
+    if (!this._running || this._handle == null) return [];
+    const errors = [];
+    for (const msg of msgs) {
+      try {
+        await this._receive(msg);
+        errors.push(undefined);
+      } catch (error) {
+        errors.push(error instanceof Error ? error : new Error(String(error)));
+      }
+    }
+    await this._drainReady();
+    return errors;
+  }
+
+  async _receive(msg) {
     const wasm = wasmReady();
 
     // Track heartbeat responses for quorum activity (leader side)
@@ -935,8 +978,6 @@ export class RaftNode {
     } catch {}
 
     await wasm.step(this._handle, msg);
-    // Optionally process readies immediately after an inbound message
-    await this._drainReady();
   }
 
   // Explicitly trigger an election (RawNode::campaign)
@@ -974,8 +1015,27 @@ export class RaftNode {
     this._emitTo(this._tickCbs, { term: this._term });
   }
 
-  // Drain Ready: persist -> send -> apply -> advance (repeat while has_ready)
+  /**
+   * Drain Ready. A Ready has to be finished before the next one is taken, so a call that arrives
+   * during a drain only makes that drain go round once more. It does not wait: the running drain
+   * may itself be waiting for the caller, as when a peer answers a message while it is being sent.
+   */
   async _drainReady() {
+    this._drainAgain = true;
+    if (this._draining) return;
+    this._draining = true;
+    try {
+      while (this._drainAgain) {
+        this._drainAgain = false;
+        await this._drainReadyOnce();
+      }
+    } finally {
+      this._draining = false;
+    }
+  }
+
+  // Drain Ready: persist -> send -> apply -> advance (repeat while has_ready)
+  async _drainReadyOnce() {
     if (!this._running || this._handle == null) return;
     const wasm = wasmReady();
 
@@ -1013,14 +1073,6 @@ export class RaftNode {
       }
 
 
-      // Persist durability at host level first (fsync in real adapters)
-      if (this.storage.persistReady) {
-        await this.storage.persistReady(this.id, ready);
-      }
-      // Inform WASM raft that persistence is complete (writes to MemStorage)
-      await wasm.persist_ready(this._handle);
-
-      // After persistence, send Ready messages (safe after durable persist)
       // Detect start of a heartbeat round when leader emits heartbeats
       const hasHeartbeat = (arr) => Array.isArray(arr) && arr.some((m) => (m && ((m.msg_type ?? m.msgType) === 8)));
       if (this._role === 'leader' && (hasHeartbeat(ready && ready.messages) || hasHeartbeat(ready && ready.persistedMessages))) {
@@ -1029,9 +1081,21 @@ export class RaftNode {
         this._hbAckSet = new Set();
         this._hbRoundEmitted = false;
       }
+      // These may leave before the entries are on this disk, so that the followers write them at the
+      // same time. The leader counts itself towards the majority only in advance_append.
       if (ready.messages && ready.messages.length) {
         await this.transport.send(this.id, ready.messages);
       }
+
+      // Persist durability at host level (fsync in real adapters)
+      if (this.storage.persistReady) {
+        await this.storage.persistReady(this.id, ready);
+      }
+      if (!this._running || this._handle == null) return;
+      // Inform WASM raft that persistence is complete (writes to MemStorage)
+      await wasm.persist_ready(this._handle);
+
+      // These promise a vote or stored entries, so they wait for the disk.
       if (ready.persistedMessages && ready.persistedMessages.length) {
         await this.transport.send(this.id, ready.persistedMessages);
       }

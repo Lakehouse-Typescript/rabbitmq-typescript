@@ -5,7 +5,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { once } from "node:events";
 import test from "node:test";
-import { RabbitMqRaftNode } from "../dist/broker/raft-cluster.js";
+import {
+  createRabbitMqRaftRequestId,
+  RABBITMQ_RAFT_REPEATED_COMMAND,
+  RabbitMqRaftNode,
+} from "../dist/broker/raft-cluster.js";
 
 const certificate = readFileSync(new URL("./fixtures/tls-server-cert.pem", import.meta.url));
 const privateKey = readFileSync(new URL("./fixtures/tls-server-key.pem", import.meta.url));
@@ -47,6 +51,43 @@ test("persists and replays commands after a Raft member address change", async (
     });
     await waitForCondition(() => applied.includes("persisted command"), "persisted command was not replayed");
     assert.deepEqual(applied, ["persisted command"]);
+  } finally {
+    await node.close();
+    rmSync(dataDirectory, { recursive: true, force: true });
+  }
+});
+
+test("applies a command that is proposed again under its request ID only once", async () => {
+  const dataDirectory = mkdtempSync(join(tmpdir(), "rabbitmq-raft-request-"));
+  const [port] = await allocatePorts(1);
+  const member = { id: "solo", host: "127.0.0.1", port };
+  const applied = [];
+  const groupOptions = {
+    groupId: "single-node",
+    onApply: (command) => {
+      applied.push(command.toString("utf8"));
+      return applied.length;
+    },
+  };
+  let node = makeNode(member, [member], dataDirectory);
+  try {
+    await node.start();
+    let group = await node.createGroup(groupOptions);
+    await waitForLeader([group]);
+    const requestId = createRabbitMqRaftRequestId();
+    assert.equal((await group.propose("once", { requestId })).value, 1);
+    assert.deepEqual((await group.propose("once", { requestId })).value, RABBITMQ_RAFT_REPEATED_COMMAND);
+    assert.equal((await group.propose("once", { requestId: createRabbitMqRaftRequestId() })).value, 2);
+    await node.close();
+
+    applied.length = 0;
+    node = makeNode(member, [member], dataDirectory);
+    await node.start();
+    group = await node.createGroup(groupOptions);
+    await waitForLeader([group]);
+    // The member still knows the request after it has replayed its log.
+    assert.deepEqual((await group.propose("once", { requestId })).value, RABBITMQ_RAFT_REPEATED_COMMAND);
+    assert.deepEqual(applied, ["once", "once"]);
   } finally {
     await node.close();
     rmSync(dataDirectory, { recursive: true, force: true });

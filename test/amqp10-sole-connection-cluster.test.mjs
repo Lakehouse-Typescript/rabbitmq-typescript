@@ -179,7 +179,7 @@ test("enforces AMQP 1.0 container uniqueness across clustered broker nodes", { t
     const refused = await openSoleConnection(addresses[1].port, "cluster-service");
     clients.push(refused.socket);
     assert.equal(refused.open.name, "open");
-    assert.equal(refused.open.fields[9]?.value[0]?.[0]?.value, "amqp:connection-establishment-failed");
+    assert.equal(refused.open.fields[9]?.value.at(-1)?.[0]?.value, "amqp:connection-establishment-failed");
     const refusedError = soleConnectionError(decodeAmqp10Performative((await refused.reader.readFrame()).payload));
     assert.equal(refusedError.condition, "amqp:invalid-field");
     assert.deepEqual(refusedError.info, [[

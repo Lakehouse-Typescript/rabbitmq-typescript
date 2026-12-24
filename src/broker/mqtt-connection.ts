@@ -29,6 +29,7 @@ import {
   type MqttSubscription,
 } from "../protocol/mqtt/index.js";
 import type { AmqpFieldTable, AmqpFieldValue } from "../protocol/amqp091/field-table.js";
+import { OrderedReplies } from "./ordered-replies.js";
 import {
   compileRabbitMqPermissions,
   compileRabbitMqTopicPermissions,
@@ -103,6 +104,12 @@ export class RabbitMqMqttConnection {
   readonly id = randomUUID();
   private readonly decoder: MqttPacketDecoder;
   private readonly pendingOutgoing = new Map<number, PendingOutgoingMessage>();
+  /** Acknowledgements that wait for their message to be on disk. */
+  private readonly publishReplies = new OrderedReplies((error) => {
+    if (this.socket.destroyed) return;
+    this.reportError(error);
+    this.socket.destroy();
+  });
   private readonly completedIncomingQos1 = new Map<number, MqttQos1Record>();
   private readonly incomingQos2 = new Map<number, string>();
   private readonly subscriptions = new Map<string, MqttSessionSubscription>();
@@ -489,6 +496,9 @@ export class RabbitMqMqttConnection {
         && !this.finished
         && !this.socket.destroyed
         && (qos === 0 || this.pendingOutgoing.size < this.effectivePrefetch),
+      availableDeliveries: () => (
+        qos === 0 ? Number.POSITIVE_INFINITY : this.effectivePrefetch - this.pendingOutgoing.size
+      ),
       isConnected: () => this.connected && !this.finished && !this.socket.destroyed,
       hasOutstandingDeliveries: () => this.pendingOutgoing.size > 0,
       beginDelivery: () => {
@@ -549,14 +559,20 @@ export class RabbitMqMqttConnection {
     if (publish.qos === 1 && publish.packetIdentifier !== undefined) {
       const previous = this.completedIncomingQos1.get(publish.packetIdentifier);
       if (publish.duplicate && previous?.fingerprint === fingerprint) {
-        await this.sendPublishAcknowledgement(MqttControlPacketType.Puback, publish.packetIdentifier, previous.reasonCode);
+        const { packetIdentifier } = publish;
+        await this.publishReplies.send(undefined, () => (
+          this.sendPublishAcknowledgement(MqttControlPacketType.Puback, packetIdentifier, previous.reasonCode)
+        ));
         return;
       }
     }
     if (publish.qos === 2 && publish.packetIdentifier !== undefined && publish.duplicate) {
       const previous = this.incomingQos2.get(publish.packetIdentifier);
       if (previous === fingerprint) {
-        await this.sendPublishAcknowledgement(MqttControlPacketType.Pubrec, publish.packetIdentifier);
+        const { packetIdentifier } = publish;
+        await this.publishReplies.send(undefined, () => (
+          this.sendPublishAcknowledgement(MqttControlPacketType.Pubrec, packetIdentifier)
+        ));
         return;
       }
     }
@@ -569,18 +585,23 @@ export class RabbitMqMqttConnection {
       connectionName: this.id,
       channelNumber: 0,
       username: this.username ?? "",
-    });
+    }, { deferPersistence: true });
     if (publish.retain) {
       await this.options.retainedStore.set(topic, message, Math.min(publish.qos, 1), publish.retain);
     }
-    const reasonCode = result.rejected && this.protocolLevel === 5 ? 0x97 : 0;
-    if (publish.qos === 1 && publish.packetIdentifier !== undefined) {
-      this.completedIncomingQos1.set(publish.packetIdentifier, { fingerprint, reasonCode });
-      await this.sendPublishAcknowledgement(MqttControlPacketType.Puback, publish.packetIdentifier, reasonCode);
-    } else if (publish.qos === 2 && publish.packetIdentifier !== undefined) {
-      this.incomingQos2.set(publish.packetIdentifier, fingerprint);
-      await this.sendPublishAcknowledgement(MqttControlPacketType.Pubrec, publish.packetIdentifier);
-    }
+    const { packetIdentifier } = publish;
+    if (packetIdentifier === undefined) return;
+    if (publish.qos === 2) this.incomingQos2.set(packetIdentifier, fingerprint);
+    await this.publishReplies.send(result.persisted, async (failure, stored) => {
+      if (failure !== undefined) throw failure;
+      const reasonCode = (stored ?? result).rejected && this.protocolLevel === 5 ? 0x97 : 0;
+      if (publish.qos === 1) {
+        this.completedIncomingQos1.set(packetIdentifier, { fingerprint, reasonCode });
+        await this.sendPublishAcknowledgement(MqttControlPacketType.Puback, packetIdentifier, reasonCode);
+      } else {
+        await this.sendPublishAcknowledgement(MqttControlPacketType.Pubrec, packetIdentifier);
+      }
+    });
   }
 
   private createBrokerMessage(
@@ -948,6 +969,7 @@ export class RabbitMqMqttConnection {
       this.gracefulDisconnect = true;
     }
     this.disconnectReceived = true;
+    await this.publishReplies.drain();
     closeMqttSocketSoon(this.socket);
   }
 

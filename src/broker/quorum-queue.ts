@@ -15,14 +15,33 @@ export interface QuorumDelayedRetryOptions {
   readonly maxMs: bigint;
 }
 
+export interface QuorumQueueLengthLimit {
+  readonly count?: string;
+  readonly bytes?: string;
+  readonly overflow: "drop-head" | "reject-publish";
+  /** Return the dropped messages, for a queue that has a dead letter exchange. */
+  readonly returnDropped?: boolean;
+}
+
 export type QuorumQueueCommand =
-  | { readonly version: 1; readonly type: "publish"; readonly message: StoredMessage }
+  | {
+    readonly version: 1;
+    readonly type: "publish";
+    readonly message: StoredMessage;
+    /**
+     * The length limits of the queue. The members apply them, so that they also hold for messages
+     * that several nodes publish at the same time.
+     */
+    readonly limit?: QuorumQueueLengthLimit;
+  }
   | {
     readonly version: 1;
     readonly type: "claim";
     readonly consumerId: string;
     readonly nodeId?: string;
     readonly nowMs?: string;
+    /** Claim up to this many messages. The result then is a list, which may be empty. */
+    readonly count?: number;
   }
   | {
     readonly version: 1;
@@ -62,6 +81,8 @@ export type QuorumQueueCommand =
     readonly message: StoredMessage;
   }
   | { readonly version: 1; readonly type: "dead-letter.confirm"; readonly messageId: string }
+  /** Changes nothing. Once it is applied, so is everything that was accepted before it. */
+  | { readonly version: 1; readonly type: "barrier" }
   | { readonly version: 1; readonly type: "inspect" }
   | { readonly version: 1; readonly type: "purge" }
   | { readonly version: 1; readonly type: "delete"; readonly ifEmpty: boolean };
@@ -95,6 +116,23 @@ interface QuorumConsumerRegistration {
 
 export { QuorumQueueStateMachineError } from '../error-definitions.js';
 
+/** One step that brings a copy of the queue up to date with its state machine. */
+export type QuorumQueueChange =
+  /** The message was added at this position of the ready messages. */
+  | { readonly type: "ready"; readonly index: number; readonly message: StoredMessage }
+  /** The first ready message was handed to a consumer. */
+  | { readonly type: "claimed"; readonly message: StoredMessage }
+  /** The first ready message was dropped because the queue was full. */
+  | { readonly type: "dropped"; readonly message: StoredMessage }
+  /** The message, which was with a consumer, is gone. */
+  | { readonly type: "removed"; readonly messageId: string };
+
+/** Beyond this many untaken changes it is cheaper to start over from a snapshot. */
+const MAX_TRACKED_CHANGES = 1_024;
+
+/** One claim of several messages ends when it has this many (base64) bytes of message bodies. */
+const MAX_CLAIM_BYTES = 1024 * 1024;
+
 export function encodeQuorumQueueCommand(command: QuorumQueueCommand): Buffer {
   return Buffer.from(JSON.stringify(command), "utf8");
 }
@@ -119,6 +157,12 @@ export class QuorumQueueStateMachine {
   private activeConsumerId: string | undefined;
   private singleActiveConsumerEnabled = false;
   private deleted = false;
+  /** Undefined when a copy has to start over from a snapshot. */
+  private changes: QuorumQueueChange[] | undefined;
+  /** Set by commands that can describe all of their effects. */
+  private commandChanges: QuorumQueueChange[] | undefined;
+  /** The size of the ready message bodies. Undefined when it has to be counted again. */
+  private readyBytes: number | undefined = 0;
 
   constructor(
     private deliveryLimit: bigint = 20n,
@@ -143,7 +187,24 @@ export class QuorumQueueStateMachine {
     this.delayedRetry = options.delayedRetry;
   }
 
+  /** The consumer that receives messages when the queue has a single active consumer. */
+  get activeConsumer(): string | undefined {
+    return this.activeConsumerId;
+  }
+
+  /**
+   * Returns what changed since the last call, or undefined when the changes were not
+   * tracked and the caller has to use `snapshot()`.
+   */
+  takeChanges(): readonly QuorumQueueChange[] | undefined {
+    const changes = this.changes;
+    this.changes = [];
+    return changes;
+  }
+
   updateMessages(messages: readonly StoredMessage[]): void {
+    this.changes = undefined;
+    this.readyBytes = undefined;
     for (const message of messages) {
       if (this.messages.has(message.id)) {
         this.messages.set(message.id, { ...message });
@@ -151,16 +212,51 @@ export class QuorumQueueStateMachine {
     }
   }
 
-  apply(commandBytes: Buffer): RabbitMqRaftAppliedValue {
-    const command = decodeQuorumQueueCommand(commandBytes);
-    if (this.deleted && command.type !== "inspect" && command.type !== "delete") {
+  apply(encodedCommand: Buffer | QuorumQueueCommand): RabbitMqRaftAppliedValue {
+    const command = Buffer.isBuffer(encodedCommand) ? decodeQuorumQueueCommand(encodedCommand) : encodedCommand;
+    if (command.type === "barrier") {
+      return null;
+    }
+    if (command.type === "inspect") {
+      return appliedSnapshotValue(this.snapshot());
+    }
+    this.commandChanges = undefined;
+    try {
+      return this.applyCommand(command);
+    } finally {
+      this.trackChanges(this.commandChanges);
+    }
+  }
+
+  private trackChanges(changes: readonly QuorumQueueChange[] | undefined): void {
+    if (changes === undefined) this.readyBytes = undefined;
+    if (this.readyBytes !== undefined) {
+      for (const change of changes ?? []) {
+        if (change.type === "ready") this.readyBytes += bodyBytes(change.message);
+        else if (change.type !== "removed") this.readyBytes -= bodyBytes(change.message);
+      }
+    }
+    if (changes === undefined || (this.changes?.length ?? 0) + changes.length > MAX_TRACKED_CHANGES) {
+      this.changes = undefined;
+    } else {
+      this.changes?.push(...changes);
+    }
+  }
+
+  private applyCommand(command: Exclude<QuorumQueueCommand, { readonly type: "inspect" | "barrier" }>): RabbitMqRaftAppliedValue {
+    if (this.deleted && command.type !== "delete") {
       return { ok: false, message: "Quorum queue has been deleted" };
     }
     switch (command.type) {
       case "publish":
-        return this.publish(command.message);
+        return this.publish(command.message, command.limit);
       case "claim":
-        return this.claim(command.consumerId, parseOptionalTimestamp(command.nowMs, "claim"), command.nodeId);
+        return this.claim(
+          command.consumerId,
+          parseOptionalTimestamp(command.nowMs, "claim"),
+          command.nodeId,
+          command.count,
+        );
       case "consumer.register":
         return this.registerConsumer(command.consumerId, command.nodeId, BigInt(command.priority));
       case "consumer.unregister":
@@ -182,7 +278,11 @@ export class QuorumQueueStateMachine {
       case "defer.release":
         return this.releaseDeferredClaims(command.consumerId);
       case "promote":
-        return this.promote(parseTimestamp(command.nowMs, "promote"));
+        return {
+          promotedCount: this.promote(parseTimestamp(command.nowMs, "promote")),
+          readyCount: this.readyCount,
+          delayedCount: this.delayedCount,
+        };
       case "recover":
         return this.recover(command.consumerId);
       case "discard":
@@ -191,8 +291,6 @@ export class QuorumQueueStateMachine {
         return this.beginDeadLetter(command.messageId, command.message);
       case "dead-letter.confirm":
         return this.confirmDeadLetter(command.messageId);
-      case "inspect":
-        return appliedSnapshotValue(this.snapshot());
       case "purge":
         return this.purge();
       case "delete":
@@ -265,9 +363,17 @@ export class QuorumQueueStateMachine {
     };
   }
 
-  private publish(message: StoredMessage): RabbitMqRaftAppliedValue {
+  private publish(message: StoredMessage, limit?: QuorumQueueLengthLimit): RabbitMqRaftAppliedValue {
     if (this.messages.has(message.id)) {
       throw new QuorumQueueStateMachineError("A quorum queue message ID can only be published once");
+    }
+    const length = {
+      count: this.readyCount + this.pendingDeadLetters.size + 1,
+      bytes: limit?.bytes === undefined ? 0 : this.lengthBytes() + bodyBytes(message),
+    };
+    if (limit?.overflow === "reject-publish" && exceedsLimit(limit, length)) {
+      this.commandChanges = [];
+      return { messageId: message.id, readyCount: this.readyCount, rejected: true };
     }
     const order = this.nextMessageSequence;
     if (!Number.isSafeInteger(order) || order === Number.MAX_SAFE_INTEGER) {
@@ -284,35 +390,112 @@ export class QuorumQueueStateMachine {
         this.addDeferredMessage(message.quorumDeferralToken, message.id);
       }
     } else if (message.quorumReturned === true || message.deliveryAttempted) {
-      this.returnedMessageIds.push(message.id);
+      const index = this.returnedMessageIds.push(message.id) - 1;
+      this.commandChanges = [{ type: "ready", index, message }];
     } else {
-      this.insertReadyMessage(message.id);
+      const index = this.returnedMessageIds.length + this.insertReadyMessage(message.id);
+      this.commandChanges = [{ type: "ready", index, message }];
     }
-    return { messageId: message.id, readyCount: this.readyCount };
+    const dropped = limit === undefined ? [] : this.dropHead(limit, length, message.id);
+    return {
+      messageId: message.id,
+      readyCount: this.readyCount,
+      ...(limit?.returnDropped === true && dropped.length > 0
+        ? { dropped: dropped.map(appliedMessageValue) }
+        : {}),
+    };
+  }
+
+  /** The size of everything that counts towards the length of the queue. */
+  private lengthBytes(): number {
+    this.readyBytes ??= [...this.returnedMessageIds, ...this.readyMessageIds]
+      .reduce((bytes, messageId) => bytes + bodyBytes(this.messages.get(messageId)), 0);
+    let bytes = this.readyBytes;
+    for (const messageId of this.delayedReadyAt.keys()) bytes += bodyBytes(this.messages.get(messageId));
+    for (const message of this.pendingDeadLetters.values()) bytes += bodyBytes(message);
+    return bytes;
+  }
+
+  private dropHead(
+    limit: QuorumQueueLengthLimit,
+    length: { count: number; bytes: number },
+    publishedMessageId: string,
+  ): StoredMessage[] {
+    const dropped: StoredMessage[] = [];
+    while (exceedsLimit(limit, length)) {
+      let messageId = this.returnedMessageIds[0] ?? this.readyMessageIds[0];
+      // A delayed message is older than the one that is being published.
+      const delayedId = messageId === undefined || messageId === publishedMessageId
+        ? this.oldestDelayedMessageId()
+        : undefined;
+      if (delayedId !== undefined) messageId = delayedId;
+      const message = messageId === undefined ? undefined : this.messages.get(messageId);
+      if (messageId === undefined || message === undefined) break;
+      if (delayedId !== undefined) {
+        this.commandChanges = undefined;
+      } else {
+        if (this.returnedMessageIds[0] === messageId) this.returnedMessageIds.shift();
+        else this.readyMessageIds.shift();
+        this.commandChanges?.push({ type: "dropped", message });
+      }
+      this.removeMessage(messageId);
+      dropped.push(message);
+      length.count -= 1;
+      length.bytes -= bodyBytes(message);
+    }
+    return dropped;
+  }
+
+  private oldestDelayedMessageId(): string | undefined {
+    let oldest: string | undefined;
+    for (const messageId of this.delayedReadyAt.keys()) {
+      if (oldest === undefined
+        || (this.messageOrder.get(messageId) ?? 0) < (this.messageOrder.get(oldest) ?? 0)) {
+        oldest = messageId;
+      }
+    }
+    return oldest;
   }
 
   private claim(
     consumerId: string,
     nowMs: bigint | undefined,
-    nodeId?: string,
+    nodeId: string | undefined,
+    count: number | undefined,
   ): RabbitMqRaftAppliedValue {
-    if (nowMs !== undefined) {
-      this.promote(nowMs);
-    }
+    const none = count === undefined ? null : [];
+    const tracked = nowMs === undefined || this.promote(nowMs) === 0;
+    if (tracked) this.commandChanges = [];
     if (this.singleActiveConsumerEnabled) {
       const handoffReady = this.advanceActiveConsumer();
       if (this.consumerRegistrations.has(consumerId)) {
         if (!handoffReady || this.activeConsumerId !== consumerId) {
-          return null;
+          return none;
         }
       } else if (!consumerId.startsWith("basic.get:")) {
-        return null;
+        return none;
       }
     }
+    if (count === undefined) return this.claimNext(consumerId, nodeId)?.value ?? null;
+    const claims: RabbitMqRaftAppliedValue[] = [];
+    let bytes = 0;
+    while (claims.length < count && bytes < MAX_CLAIM_BYTES) {
+      const claim = this.claimNext(consumerId, nodeId);
+      if (claim === undefined) break;
+      claims.push(claim.value);
+      bytes += claim.bytes;
+    }
+    return claims;
+  }
+
+  private claimNext(
+    consumerId: string,
+    nodeId: string | undefined,
+  ): { readonly value: RabbitMqRaftAppliedValue; readonly bytes: number } | undefined {
     const deferredMessageId = this.takeClaimedDeferred(consumerId);
     const messageId = deferredMessageId ?? this.returnedMessageIds[0] ?? this.readyMessageIds[0];
     if (messageId === undefined) {
-      return null;
+      return undefined;
     }
     const message = this.messages.get(messageId);
     if (message === undefined) {
@@ -348,11 +531,17 @@ export class QuorumQueueStateMachine {
       ...(deliveryNodeId === undefined ? {} : { nodeId: deliveryNodeId }),
       sequence,
     });
-    return {
+    if (deferredMessageId === undefined) {
+      this.commandChanges?.push({ type: "claimed", message: deliveredMessage });
+    } else {
+      this.commandChanges = undefined;
+    }
+    const value = {
       deliveryId,
       message: appliedMessageValue(deliveredMessage),
       ...(deferredMessageId === undefined ? {} : { deferred: true }),
     };
+    return { value, bytes: deliveredMessage.body.length };
   }
 
   private registerConsumer(consumerId: string, nodeId: string, priority: bigint): RabbitMqRaftAppliedValue {
@@ -550,6 +739,9 @@ export class QuorumQueueStateMachine {
       }
     }
     this.advanceActiveConsumer();
+    if (!requeue) {
+      this.commandChanges = ordered.map((delivery) => ({ type: "removed", messageId: delivery.messageId }));
+    }
     return {
       settledCount: ordered.length,
       readyCount: this.readyCount,
@@ -602,12 +794,8 @@ export class QuorumQueueStateMachine {
       ...this.readyMessageIds,
       ...this.delayedReadyAt.keys(),
     ]);
-    for (const messageId of messageIds) {
-      if (!readyIds.has(messageId)) {
-        throw new QuorumQueueStateMachineError("A quorum queue can only discard a ready message");
-      }
-    }
-    const discardedIds = new Set(messageIds);
+    // A message that was handed to a consumer in the meantime stays with that consumer.
+    const discardedIds = new Set(messageIds.filter((messageId) => readyIds.has(messageId)));
     for (let index = this.readyMessageIds.length - 1; index >= 0; index -= 1) {
       const messageId = this.readyMessageIds[index];
       if (messageId !== undefined && discardedIds.has(messageId)) {
@@ -693,7 +881,9 @@ export class QuorumQueueStateMachine {
     return { ok: true, messageCount };
   }
 
-  private promote(nowMs: bigint): RabbitMqRaftAppliedValue {
+  /** Makes delayed messages ready when their time has come, and returns how many did. */
+  private promote(nowMs: bigint): number {
+    if (this.delayedReadyAt.size === 0) return 0;
     const ready = [...this.delayedReadyAt.entries()]
       .filter(([, readyAt]) => readyAt <= nowMs)
       .sort(([leftId, leftAt], [rightId, rightAt]) => (
@@ -712,7 +902,7 @@ export class QuorumQueueStateMachine {
       this.messages.set(messageId, promotedMessage);
       this.returnedMessageIds.push(messageId);
     }
-    return { promotedCount: ready.length, readyCount: this.readyCount, delayedCount: this.delayedCount };
+    return ready.length;
   }
 
   private shouldDelay(deliveryFailed: boolean): boolean {
@@ -728,7 +918,8 @@ export class QuorumQueueStateMachine {
     }
   }
 
-  private insertReadyMessage(messageId: string): void {
+  /** Adds a message in priority order and returns its position. */
+  private insertReadyMessage(messageId: string): number {
     const priority = this.messagePriorities.get(messageId) ?? 0;
     const order = this.messageOrder.get(messageId);
     if (order === undefined) {
@@ -755,6 +946,7 @@ export class QuorumQueueStateMachine {
       }
     }
     this.readyMessageIds.splice(lower, 0, messageId);
+    return lower;
   }
 
   private priorityFor(message: StoredMessage): number {
@@ -885,7 +1077,7 @@ export class QuorumQueueStateMachine {
   }
 }
 
-function decodeQuorumQueueCommand(commandBytes: Buffer): QuorumQueueCommand {
+export function decodeQuorumQueueCommand(commandBytes: Buffer): QuorumQueueCommand {
   let value: unknown;
   try {
     value = JSON.parse(commandBytes.toString("utf8")) as unknown;
@@ -897,7 +1089,9 @@ function decodeQuorumQueueCommand(commandBytes: Buffer): QuorumQueueCommand {
   }
   switch (value.type) {
     case "publish":
-      if (!hasExactKeys(value, ["version", "type", "message"]) || !isStoredMessage(value.message)) {
+      if (!hasOptionalKeys(value, ["version", "type", "message"], ["limit"])
+        || !isStoredMessage(value.message)
+        || (value.limit !== undefined && !isLengthLimit(value.limit))) {
         throw new QuorumQueueStateMachineError("Quorum queue publish command is invalid");
       }
       try {
@@ -907,8 +1101,9 @@ function decodeQuorumQueueCommand(commandBytes: Buffer): QuorumQueueCommand {
       }
       return value as unknown as QuorumQueueCommand;
     case "claim":
-      if (!hasOptionalKeys(value, ["version", "type", "consumerId"], ["nodeId", "nowMs"])
+      if (!hasOptionalKeys(value, ["version", "type", "consumerId"], ["nodeId", "nowMs", "count"])
         || !isNonEmptyString(value.consumerId)
+        || (value.count !== undefined && !(Number.isSafeInteger(value.count) && (value.count as number) > 0))
         || (value.nodeId !== undefined && !isNonEmptyString(value.nodeId))
         || !isOptionalTimestamp(value.nowMs)) {
         throw new QuorumQueueStateMachineError("Quorum queue consumer command is invalid");
@@ -988,6 +1183,7 @@ function decodeQuorumQueueCommand(commandBytes: Buffer): QuorumQueueCommand {
         throw new QuorumQueueStateMachineError("Quorum queue delete command is invalid");
       }
       return value as unknown as QuorumQueueCommand;
+    case "barrier":
     case "inspect":
       if (!hasExactKeys(value, ["version", "type"])) {
         throw new QuorumQueueStateMachineError("Quorum queue inspection command is invalid");
@@ -1124,6 +1320,27 @@ function hasOptionalKeys(
     return false;
   }
   return keys.every((key) => required.includes(key) || optional.includes(key));
+}
+
+function isLengthLimit(value: unknown): value is QuorumQueueLengthLimit {
+  return isRecord(value)
+    && hasOptionalKeys(value, ["overflow"], ["count", "bytes", "returnDropped"])
+    && (value.overflow === "drop-head" || value.overflow === "reject-publish")
+    && isOptionalTimestamp(value.count)
+    && isOptionalTimestamp(value.bytes)
+    && (value.returnDropped === undefined || typeof value.returnDropped === "boolean");
+}
+
+function exceedsLimit(
+  limit: QuorumQueueLengthLimit,
+  length: { readonly count: number; readonly bytes: number },
+): boolean {
+  return (limit.count !== undefined && BigInt(length.count) > BigInt(limit.count))
+    || (limit.bytes !== undefined && BigInt(length.bytes) > BigInt(limit.bytes));
+}
+
+function bodyBytes(message: StoredMessage | undefined): number {
+  return message === undefined ? 0 : Buffer.byteLength(message.body, "base64");
 }
 
 function appliedMessageValue(message: StoredMessage): { readonly [key: string]: RabbitMqRaftAppliedValue } {
