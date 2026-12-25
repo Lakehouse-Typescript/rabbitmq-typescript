@@ -42,3 +42,32 @@ node publish-consume.mjs
 The client prints `Hello from RabbitMQ`. The exclusive queue belongs to this
 connection and is removed when the connection closes. See [broker core](broker.md)
 for named queues, routing, and durable messages.
+
+## Replay uncertain publications
+
+Copy [replay.mjs](replay.mjs) next to your installed `amqplib` package and
+start the local broker. Use a dedicated demo queue and directory. The script
+keeps a SQLite ledger in `restock-demo.sqlite` across runs.
+
+```sh
+node replay.mjs
+node replay.mjs
+```
+
+On a fresh run the script publishes 144 restocks and records 144 units.
+The second run reports zero new publications and the same 144 units.
+Set `AMQP_URL` to use another broker. For broker restarts, configure a
+persistent [data directory](broker.md) and keep the SQLite file.
+
+The publisher saves each event before sending it. A durable queue, persistent
+messages, mandatory routing and publisher confirms let it mark a batch confirmed
+after the broker accepts it. If the connection closes before that point, rerun
+the script with the same IDs. For example, if 18 events already took effect,
+replaying all 144 adds just the remaining 126.
+
+The consumer inserts the ID and updates inventory in one transaction, then
+acknowledges the delivery. A crash between commit and acknowledgement is safe
+to replay. A failed transaction leaves the message for redelivery on connection
+close. Investigate a conflicting ID or invalid payload before restarting.
+Use a shared transactional store for multiple consumer hosts and pass the event
+ID as an idempotency key to any external service that supports one.

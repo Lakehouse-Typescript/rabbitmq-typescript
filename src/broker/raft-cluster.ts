@@ -18,7 +18,7 @@ import {
   type RaftSnapshot,
   type RaftStatus,
   type RaftTransport,
-} from "@distributed-cordis/raft-logic";
+} from "#raft-logic";
 import { RabbitMqRaftGroupError } from '../error-definitions.js';
 import type { RabbitMqAmqp10SoleConnectionProbe } from "./amqp10-sole-connection.js";
 import { RaftFrameReader, RaftPeerConnection, acknowledgeRaftFrames, encodeRaftFrame } from "./raft-peer-connection.js";

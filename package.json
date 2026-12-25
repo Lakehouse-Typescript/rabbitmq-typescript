@@ -1,19 +1,45 @@
 {
   "name": "rabbitmq-typescript",
   "version": "0.1.0",
-  "description": "A TypeScript message broker targeting RabbitMQ compatibility.",
+  "description": "Run a RabbitMQ-compatible message broker in TypeScript using AMQP 0-9-1.",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Lakehouse-Typescript/rabbitmq-typescript.git"
+  },
+  "homepage": "https://github.com/Lakehouse-Typescript/rabbitmq-typescript",
+  "bugs": {
+    "url": "https://github.com/Lakehouse-Typescript/rabbitmq-typescript/issues"
+  },
+  "keywords": [
+    "rabbitmq",
+    "amqp",
+    "messaging",
+    "typescript",
+    "message-broker",
+    "amqp-0-9-1"
+  ],
   "type": "module",
   "engines": {
     "node": ">=22.15.0"
   },
   "files": [
     "dist/",
+    "!dist/**/*.map",
     "spec/",
     "docs/",
-    "vendor/raft-logic/",
+    "vendor/raft-logic/*.mjs",
+    "vendor/raft-logic/*.d.ts",
+    "vendor/raft-logic/LICENSE",
+    "vendor/raft-logic/wasm/",
     "README.md",
     "LICENSE"
   ],
+  "imports": {
+    "#raft-logic": {
+      "types": "./vendor/raft-logic/index.d.ts",
+      "default": "./vendor/raft-logic/index.mjs"
+    }
+  },
   "exports": {
     "./errors": {
       "types": "./dist/error-catalog.d.ts",
@@ -47,7 +73,7 @@
     "build": "node vendor/raft-logic/scripts/verify-wasm-artifacts.mjs && npm run generate:amqp091 && tsc -p tsconfig.json",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "test": "npm run build && node --test",
-    "prepack": "npm run build"
+    "prepack": "npm run build -- --sourceMap false"
   },
   "devDependencies": {
     "@babel/parser": ">=7.29.21",
@@ -59,7 +85,6 @@
   },
   "license": "Apache-2.0",
   "dependencies": {
-    "@distributed-cordis/raft-logic": "file:vendor/raft-logic",
     "ws": "^8.23.4"
   }
 }

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { InMemoryStorage, InMemoryTransport, RaftNode } from "@distributed-cordis/raft-logic";
+import { InMemoryStorage, InMemoryTransport, RaftNode } from "#raft-logic";
 
 test("replicates learner membership without granting a vote", async () => {
   const transport = new InMemoryTransport();
