@@ -4,7 +4,7 @@ Node.js 22.15.0+ · [npm][lh-pkg] · [Ecosystem][lh-hub]
 
 A TypeScript message broker for Node.js, built against RabbitMQ and AMQP 0-9-1. RabbitMQ 4.4.2 is the compatibility reference.
 
-[Quick start](#quick-start) · [Guides](#guides) · [Development](#development) · [License](#license)
+[Quick start](#quick-start) · [Features](https://github.com/Lakehouse-Typescript/rabbitmq-typescript/blob/main/FEATURES.md) · [Guides](#guides) · [Development](#development) · [License](#license)
 
 ## Quick start
 
