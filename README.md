@@ -62,6 +62,13 @@ The seven-byte header and final frame marker leave 65,528 bytes of payload.
 A declared payload of 65,529 raises `AmqpProtocolError` for a 65,537-byte
 frame. Split large message bodies across frames.
 
+## Embed the broker
+
+Import `createRabbitMqServer`, `RabbitMqServer` and `RabbitMqServerOptions`
+from `rabbitmq-typescript/broker`. Call `await server.listen()` before connecting
+clients and `await server.close()` when the owner shuts down. For frame handling,
+use the matching `rabbitmq-typescript/protocol/*` entry point.
+
 ## Development
 
 ```sh

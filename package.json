@@ -45,6 +45,10 @@
       "types": "./dist/error-catalog.d.ts",
       "default": "./dist/error-catalog.js"
     },
+    "./broker": {
+      "types": "./dist/broker-api.d.ts",
+      "import": "./dist/broker-api.js"
+    },
     ".": {
       "types": "./dist/index.d.ts",
       "import": "./dist/index.js"
