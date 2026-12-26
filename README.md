@@ -1,8 +1,8 @@
-# rabbitmq-typescript
+# RabbitMQ TypeScript — AMQP message broker
 
-Node.js 22.15.0+ · [npm][lh-pkg] · [Ecosystem][lh-hub]
+Run a RabbitMQ-compatible message broker in Node.js and route messages over AMQP 0-9-1. The TypeScript broker uses RabbitMQ 4.4.2 as its compatibility reference.
 
-A TypeScript message broker for Node.js, built against RabbitMQ and AMQP 0-9-1. RabbitMQ 4.4.2 is the compatibility reference.
+Node.js 22.15.0+ · [`rabbitmq-typescript` on npm][lh-pkg] · [Ecosystem][lh-hub]
 
 [Quick start](#quick-start) · [Features](https://github.com/Lakehouse-Typescript/rabbitmq-typescript/blob/main/FEATURES.md) · [Guides](#guides) · [Development](#development) · [License](#license)
 

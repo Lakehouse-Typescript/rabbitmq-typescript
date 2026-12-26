@@ -1,7 +1,7 @@
 {
   "name": "rabbitmq-typescript",
   "version": "0.2.0",
-  "description": "Run a RabbitMQ-compatible message broker in TypeScript using AMQP 0-9-1.",
+  "description": "Run a RabbitMQ-compatible message broker in Node.js and route messages over AMQP 0-9-1.",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/Lakehouse-Typescript/rabbitmq-typescript.git"

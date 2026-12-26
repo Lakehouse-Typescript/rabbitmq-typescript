@@ -1,4 +1,6 @@
-# RabbitMQ features
+# RabbitMQ TypeScript features
+
+[Quick start](README.md#quick-start) · [rabbitmq-typescript](README.md)
 
 ## Route messages
 
