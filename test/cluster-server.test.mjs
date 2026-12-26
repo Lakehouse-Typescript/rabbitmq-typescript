@@ -1837,7 +1837,6 @@ test("redispatches work that arrives while a clustered queue pump is active", { 
       tls,
     },
   });
-  let secondDelivery;
   let allowDelivery = true;
   const received = [];
   const consumer = {
@@ -1861,8 +1860,6 @@ test("redispatches work that arrives while a clustered queue pump is active", { 
           redelivered: false,
           deliveryAttempted: false,
         });
-      } else if (received.length === 2) {
-        secondDelivery = message;
       }
     },
     endDelivery: () => {
@@ -1896,13 +1893,14 @@ test("redispatches work that arrives while a clustered queue pump is active", { 
       redelivered: false,
       deliveryAttempted: false,
     });
-    await waitForCondition(() => received.length === 1, 5_000);
-    await waitForCondition(() => secondDelivery !== undefined, 5_000);
-    assert.equal(received[0]?.id, "pending-dispatch-first");
-    assert.equal(secondDelivery?.id, "pending-dispatch-second");
+    await waitForCondition(() => received.length >= 2, 5_000);
+    assert.deepEqual(received.map((message) => message.id), [
+      "pending-dispatch-first",
+      "pending-dispatch-second",
+    ]);
     await server.broker.acknowledge([
       { queueName: queue.name, message: received[0] },
-      { queueName: queue.name, message: secondDelivery },
+      { queueName: queue.name, message: received[1] },
     ]);
   } finally {
     await server.close();
