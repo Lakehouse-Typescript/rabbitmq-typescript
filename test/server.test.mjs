@@ -4344,6 +4344,89 @@ test("rebuilds x-consistent-hash weights from durable bindings after restart", a
   }
 });
 
+for (const operation of ["ack", "nack"]) {
+  test("rejects an unknown bulk " + operation + " without settling earlier deliveries", async () => {
+    await withServer(async ({ host, port }) => {
+      const connection = await connect(host, port);
+      try {
+        const observer = await connection.createChannel();
+        for (const target of ["future", "already acknowledged", "staged"]) {
+          const channel = await connection.createChannel();
+          channel.on("error", () => undefined);
+          const { queue } = await channel.assertQueue("");
+          for (const body of ["first", "second"]) {
+            channel.sendToQueue(queue, Buffer.from(body));
+          }
+          const first = await channel.get(queue);
+          const second = await channel.get(queue);
+          assert.ok(first && second);
+          if (target === "staged") await selectTransactions(channel);
+          if (target !== "future") channel.ack(second);
+          const deliveryTag = second.fields.deliveryTag + (target === "future" ? 1 : 0);
+          const message = { fields: { deliveryTag } };
+          if (operation === "ack") channel.ack(message, true);
+          else channel.nack(message, true, false);
+          await assert.rejects(channel.checkQueue(queue), (error) => (
+            error.code === 406 && error.message.includes("unknown delivery tag " + deliveryTag)
+          ));
+
+          const expected = target === "already acknowledged" ? ["first"] : ["first", "second"];
+          for (const body of expected) {
+            const delivery = await observer.get(queue, { noAck: true });
+            assert.ok(delivery);
+            assert.equal(delivery.content.toString(), body);
+            assert.equal(delivery.fields.redelivered, true);
+          }
+          assert.equal(await observer.get(queue, { noAck: true }), false);
+        }
+      } finally {
+        await connection.close();
+      }
+    });
+  });
+}
+
+test("transactional bulk acknowledgements skip staged deliveries and respect the upper tag", async () => {
+  await withServer(async ({ host, port }) => {
+    const connection = await connect(host, port);
+    try {
+      const channel = await connection.createChannel();
+      channel.on("error", () => undefined);
+      const { queue } = await channel.assertQueue("");
+      for (const body of ["first", "second", "third"]) {
+        channel.sendToQueue(queue, Buffer.from(body));
+      }
+      await selectTransactions(channel);
+      const first = await channel.get(queue);
+      const second = await channel.get(queue);
+      const third = await channel.get(queue);
+      assert.ok(first && second && third);
+      channel.ackAll();
+      await rollbackTransaction(channel);
+
+      channel.reject(first, true);
+      channel.ack(second, true);
+      channel.nackAll(true);
+      channel.ackAll();
+      await commitTransaction(channel);
+      await channel.close();
+
+      const observer = await connection.createChannel();
+      const returned = [];
+      for (let i = 0; i < 2; i++) {
+        const delivery = await observer.get(queue, { noAck: true });
+        assert.ok(delivery);
+        assert.equal(delivery.fields.redelivered, true);
+        returned.push(delivery.content.toString());
+      }
+      assert.deepEqual(returned.sort(), ["first", "third"]);
+      assert.equal(await observer.get(queue, { noAck: true }), false);
+    } finally {
+      await connection.close();
+    }
+  });
+});
+
 test("commits transactional publishes and rolls back uncommitted publishes", async () => {
   await withServer(async ({ host, port }) => {
     const connection = await connect(host, port);

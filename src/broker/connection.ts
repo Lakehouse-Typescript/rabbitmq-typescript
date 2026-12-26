@@ -4466,13 +4466,24 @@ export class AmqpConnection {
   }
 
   private deliveryTags(channel: ChannelState, deliveryTag: bigint, multiple: boolean): bigint[] {
-    const tags = [...channel.unacked.keys()].filter((tag) => (
-      multiple ? deliveryTag === 0n || tag <= deliveryTag : tag === deliveryTag
-    ));
-    if (tags.length === 0 && !(multiple && deliveryTag === 0n)) {
-      throw new ChannelFault("PRECONDITION_FAILED - unknown delivery tag", 406);
+    const all = multiple && deliveryTag === 0n;
+    const { unacked, transactionalDeliveryTags } = channel;
+    if (!all && (!unacked.has(deliveryTag) || transactionalDeliveryTags.has(deliveryTag))) {
+      throw new ChannelFault("PRECONDITION_FAILED - unknown delivery tag " + String(deliveryTag), 406);
     }
-    if (tags.some((tag) => channel.unacked.get(tag)?.timingOut === true)) {
+
+    const tags: bigint[] = [];
+    if (multiple) {
+      // Staged deliveries stay in unacked for rollback, but cannot be settled twice.
+      for (const tag of unacked.keys()) {
+        if ((all || tag <= deliveryTag) && !transactionalDeliveryTags.has(tag)) {
+          tags.push(tag);
+        }
+      }
+    } else {
+      tags.push(deliveryTag);
+    }
+    if (tags.some((tag) => unacked.get(tag)?.timingOut === true)) {
       throw new ChannelFault("PRECONDITION_FAILED - delivery acknowledgement timed out", 406);
     }
     return tags;
@@ -4482,9 +4493,6 @@ export class AmqpConnection {
     channel: ChannelState,
     operation: Extract<TransactionOperation, { type: "ack" | "reject" }>,
   ): void {
-    if (operation.deliveryTags.some((tag) => channel.transactionalDeliveryTags.has(tag))) {
-      throw new ChannelFault("PRECONDITION_FAILED - delivery tag was already settled in this transaction", 406);
-    }
     for (const tag of operation.deliveryTags) {
       channel.transactionalDeliveryTags.add(tag);
     }
