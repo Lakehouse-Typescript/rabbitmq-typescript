@@ -577,11 +577,37 @@ async function syncDirectory(directoryPath: string): Promise<void> {
   }
 }
 
+interface JournalProgress {
+  length: number;
+  digest: string;
+}
+
+function journalProgress(length: number, hash: ReturnType<typeof createHash>): JournalProgress {
+  return { length, digest: hash.copy().digest("hex") };
+}
+
+async function readProgress(file: string): Promise<JournalProgress[] | undefined> {
+  const data = await readFile(file, "utf8").catch((error: unknown) => {
+    if (!isErrorCode(error, "ENOENT")) throw error;
+    return undefined;
+  });
+  if (data === undefined) return undefined;
+  const entries: unknown = JSON.parse(data);
+  if (!Array.isArray(entries) || entries.length < 1 || entries.length > 2
+    || !entries.every((entry) => isRecord(entry) && typeof entry.length === "number"
+      && Number.isSafeInteger(entry.length) && entry.length >= 0
+      && typeof entry.digest === "string" && /^[a-f0-9]{64}$/.test(entry.digest))) {
+    throw new Error("Invalid RabbitMQ journal progress");
+  }
+  return entries;
+}
+
 export class RabbitMqJournal implements DurableJournal {
   private handle: FileHandle | undefined;
   private lockToken: string | undefined;
   private byteLength = 0;
   private checkpointByteLength = 0;
+  private hash = createHash("sha256");
   private pendingRecords: string[] = [];
   private pendingBytes = 0;
   private appendedEvents = 0;
@@ -607,9 +633,20 @@ export class RabbitMqJournal implements DurableJournal {
     await this.acquireLock();
     try {
       const replay = new JournalReplay(createEmptySnapshot());
-      const { completeLength, fileLength } = await readJournalLines(this.journalPath, (line) => {
-        replay.apply(decodeJournalRecord(line));
+      const progress = await readProgress(this.journalPath + ".progress");
+      const hash = createHash("sha256");
+      let verified = progress?.some((p) => p.length === 0 && p.digest === journalProgress(0, hash).digest);
+      const { completeLength, fileLength } = await readJournalLines(this.journalPath, (line, end) => {
+        if (line.length) replay.apply(decodeJournalRecord(line.toString("utf8"), progress !== undefined));
+        hash.update(line).update("\n");
+        if (progress?.some((p) => p.length === end && p.digest === journalProgress(end, hash).digest)) {
+          verified = true;
+        }
       });
+      // Do not truncate a line or clean up stream segments until we have
+      // authenticated the entire prefix acknowledged by the previous writer.
+      if (progress && !verified) throw new Error("RabbitMQ journal is behind or differs from durable progress");
+      this.hash = hash;
       const snapshot = replay.snapshot();
       await this.streamSegments.cleanupOrphanQueues(snapshot.queues.map((queue) => queue.name));
       this.handle = await open(this.journalPath, "a+", 0o600);
@@ -622,8 +659,9 @@ export class RabbitMqJournal implements DurableJournal {
       this.byteLength = completeLength;
       if (fileLength !== completeLength) {
         await this.handle.truncate(completeLength);
-        await this.handle.sync();
       }
+      await this.handle.sync();
+      await this.saveProgress([journalProgress(completeLength, hash)]);
       return snapshot;
     } catch (error) {
       await this.abort();
@@ -681,6 +719,9 @@ export class RabbitMqJournal implements DurableJournal {
         await this.streamSegments.sync();
         await handle.appendFile(bytes);
         await handle.datasync();
+        const next = this.hash.copy().update(bytes);
+        await this.saveProgress([journalProgress(this.byteLength + bytes.byteLength, next)]);
+        this.hash = next;
       } catch (error) {
         this.fail(error);
         return;
@@ -898,6 +939,25 @@ export class RabbitMqJournal implements DurableJournal {
     }
   }
 
+  private async saveProgress(entries: JournalProgress[]): Promise<void> {
+    const file = this.journalPath + ".progress";
+    const temporary = file + "." + randomUUID() + ".tmp";
+    try {
+      const handle = await open(temporary, "wx", 0o600);
+      try {
+        await handle.writeFile(JSON.stringify(entries));
+        await handle.sync();
+      } finally {
+        await handle.close();
+      }
+      await rename(temporary, file);
+      await syncDirectory(this.dataDirectory);
+    } catch (error) {
+      await unlink(temporary).catch(() => undefined);
+      throw error;
+    }
+  }
+
   private async replaceWithCheckpoint(snapshot: DurableBrokerSnapshot): Promise<void> {
     this.requireHandle();
     await this.flushOperation;
@@ -905,6 +965,7 @@ export class RabbitMqJournal implements DurableJournal {
     const events = this.appendedEvents;
     const temporaryPath = this.journalPath + "." + randomUUID() + ".tmp";
     let checkpointByteLength = 0;
+    const next = createHash("sha256");
     try {
       await this.streamSegments.sync();
       const temporaryHandle = await open(temporaryPath, "wx", 0o600);
@@ -912,12 +973,19 @@ export class RabbitMqJournal implements DurableJournal {
         for (const event of checkpointEvents(snapshot)) {
           const record = Buffer.from(encodeJournalRecord(event), "utf8");
           await temporaryHandle.appendFile(record);
+          next.update(record);
           checkpointByteLength += record.byteLength;
         }
         await temporaryHandle.sync();
       } finally {
         await temporaryHandle.close();
       }
+      // A crash at rename can leave either journal. Both must be independently
+      // verifiable until the replacement directory entry is durable.
+      await this.saveProgress([
+        journalProgress(this.byteLength, this.hash),
+        journalProgress(checkpointByteLength, next),
+      ]);
       await rename(temporaryPath, this.journalPath);
     } catch (error) {
       await unlink(temporaryPath).catch(() => undefined);
@@ -927,6 +995,8 @@ export class RabbitMqJournal implements DurableJournal {
     this.handle = undefined;
     await previousHandle?.close().catch(() => undefined);
     await syncDirectory(this.dataDirectory);
+    await this.saveProgress([journalProgress(checkpointByteLength, next)]);
+    this.hash = next;
     this.handle = await open(this.journalPath, "a+", 0o600);
     this.byteLength = checkpointByteLength;
     this.checkpointByteLength = checkpointByteLength;
@@ -981,7 +1051,7 @@ function* checkpointEvents(snapshot: DurableBrokerSnapshot): Generator<DurableJo
 /** Reads the complete lines of a journal. Bytes after the last newline are an unfinished write. */
 async function readJournalLines(
   filePath: string,
-  onLine: (line: string) => void,
+  onLine: (line: Buffer, end: number) => void,
 ): Promise<{ readonly completeLength: number; readonly fileLength: number }> {
   let handle: FileHandle;
   try {
@@ -1003,7 +1073,7 @@ async function readJournalLines(
       for (let end = bytes.indexOf(0x0a); end !== -1; end = bytes.indexOf(0x0a, start)) {
         const line = Buffer.concat([...partialLine, bytes.subarray(start, end)]);
         partialLine = [];
-        if (line.byteLength > 0) onLine(line.toString("utf8"));
+        onLine(line, fileLength + end + 1);
         start = end + 1;
         completeLength = fileLength + start;
       }
@@ -1499,14 +1569,15 @@ function removeAutoDeleteExchanges(
 function encodeJournalRecord(event: DurableJournalEvent): string {
   const payload = JSON.stringify(event);
   const checksum = createHash("sha256").update(payload).digest("hex");
-  return JSON.stringify({ version: 1, payload, checksum }) + "\n";
+  return JSON.stringify({ version: 1, payload, checksum, tracked: true }) + "\n";
 }
 
-function decodeJournalRecord(line: string): DurableJournalEvent {
+function decodeJournalRecord(line: string, hasProgress: boolean): DurableJournalEvent {
   const record: unknown = JSON.parse(line);
   if (!isRecord(record) || record.version !== 1 || typeof record.payload !== "string" || typeof record.checksum !== "string") {
     throw new Error("RabbitMQ journal record has an invalid envelope");
   }
+  if (record.tracked === true && !hasProgress) throw new Error("Missing RabbitMQ journal progress");
   const checksum = createHash("sha256").update(record.payload).digest("hex");
   if (checksum !== record.checksum) {
     throw new Error("RabbitMQ journal record checksum does not match");

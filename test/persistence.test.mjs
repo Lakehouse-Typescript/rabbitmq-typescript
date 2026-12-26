@@ -417,3 +417,47 @@ test("uses the newest recovered record when a stream offset is appended again", 
     rmSync(dataDirectory, { recursive: true, force: true });
   }
 });
+
+test("journal refuses a lost durable prefix before repair or checkpoint cleanup", async () => {
+  const dir = temporaryDirectory();
+  const file = join(dir, "rabbitmq-typescript.journal");
+  try {
+    const journal = new RabbitMqJournal(dir);
+    await journal.open();
+    for (let i = 0; i < 20; i++) await journal.append(exchangeEvent("orders-" + i));
+    await journal.sync();
+    await journal.abort();
+    const intact = readFileSync(file);
+    const middle = Math.floor(intact.length / 2);
+    for (const length of [0, middle, intact.indexOf(10, middle) + 1]) {
+      const damaged = intact.subarray(0, length);
+      writeFileSync(file, damaged);
+      await assert.rejects(new RabbitMqJournal(dir).open(), /durable progress/);
+      assert.deepEqual(readFileSync(file), damaged);
+    }
+    writeFileSync(file, intact);
+    const before = readFileSync(file + ".progress");
+    rmSync(file + ".progress");
+    await assert.rejects(new RabbitMqJournal(dir).open(), /Missing RabbitMQ journal progress/);
+    writeFileSync(file + ".progress", before);
+    const recovered = new RabbitMqJournal(dir);
+    const snapshot = await recovered.open();
+    assert.equal(snapshot.exchanges.length, 20);
+    await recovered.close(snapshot);
+    const checkpoint = readFileSync(file);
+    const after = readFileSync(file + ".progress");
+    // Simulate either side of the checkpoint rename with a pending receipt.
+    for (const bytes of [intact, checkpoint]) {
+      writeFileSync(file, bytes);
+      writeFileSync(file + ".progress", JSON.stringify([...JSON.parse(before), ...JSON.parse(after)]));
+      const reopened = new RabbitMqJournal(dir);
+      assert.equal((await reopened.open()).exchanges.length, 20);
+      await reopened.abort();
+      assert.equal(JSON.parse(readFileSync(file + ".progress")).length, 1);
+    }
+    writeFileSync(file, intact);
+    await assert.rejects(new RabbitMqJournal(dir).open(), /durable progress/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

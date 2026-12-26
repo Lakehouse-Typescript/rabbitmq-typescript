@@ -281,7 +281,12 @@ for the strategy's guarantees and configuration.
 ## Durability
 
 The data directory is locked while the broker is open and the journal is compacted into
-a checkpoint when the broker closes.
+a checkpoint when the broker closes. Keep `rabbitmq-typescript.journal.progress` with
+the journal in backups. After each group of writes the broker syncs a receipt for the
+durable prefix before confirming messages. Startup refuses an incomplete or changed
+prefix. Older journals acquire a receipt on first open. Restore the complete directory
+from one consistent backup if progress verification fails. Rolling back both files
+together cannot be detected locally.
 
 The broker sends a publisher confirm for a persistent message after the message is synced to
 disk. Messages that arrive during a sync share the next one, so publishers that keep several
