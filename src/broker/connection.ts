@@ -683,7 +683,7 @@ export class AmqpConnection {
     let count = 0;
     for (const channel of this.channels.values()) {
       for (const delivery of channel.unacked.values()) {
-        if (delivery.queueName === queueName) count += 1;
+        if (delivery.queueName === queueName && this.broker.findDeliveryQueue(queueName, delivery.message)) count += 1;
       }
     }
     return count;
@@ -2512,19 +2512,17 @@ export class AmqpConnection {
     state: Amqp10Value | undefined,
   ): Promise<void> {
     link.unsettled.delete(deliveryId);
+    const queue = this.broker.findDeliveryQueue(delivery.queueName, delivery.message);
+    if (queue === undefined) return;
     if (outcome === "accepted") {
       await this.broker.acknowledge([{ queueName: delivery.queueName, message: delivery.message, consumer: delivery.consumer }]);
     } else if (outcome === "rejected") {
-      if (!this.broker.hasQueue(delivery.queueName)) return;
-      const queue = this.broker.getQueue(delivery.queueName, this.id);
       if (queue.queueType === "stream") {
         await this.broker.acknowledge([{ queueName: delivery.queueName, message: delivery.message, consumer: delivery.consumer }]);
       } else {
         await this.broker.deadLetter([{ queueName: delivery.queueName, message: delivery.message }], "rejected", true);
       }
     } else if (outcome === "modified") {
-      if (!this.broker.hasQueue(delivery.queueName)) return;
-      const queue = this.broker.getQueue(delivery.queueName, this.id);
       const modified = readAmqp10ModifiedOutcome(state);
       const message = queue.queueType === "quorum"
         ? applyRabbitMqAmqp10ModifiedAnnotations(delivery.message, modified.annotations.slice(0, 32))
@@ -2553,8 +2551,8 @@ export class AmqpConnection {
     deliveryFailed: boolean,
     persistMessageUpdates = false,
   ): Promise<void> {
-    if (!this.broker.hasQueue(delivery.queueName)) return;
-    const queue = this.broker.getQueue(delivery.queueName, this.id);
+    const queue = this.broker.findDeliveryQueue(delivery.queueName, delivery.message);
+    if (queue === undefined) return;
     if (queue.queueType === "stream") {
       const offset = delivery.message.streamOffset;
       if (offset !== undefined) {
@@ -3424,6 +3422,7 @@ export class AmqpConnection {
         throw new ChannelFault("CHANNEL_ERROR - channel is already open", 504);
       case "channel.close":
         await this.finishBeforeClose();
+        channel.closing = true;
         await this.sendMethod(channel.id, "channel.close-ok");
         await this.closeChannelState(channel);
         return;
@@ -3907,6 +3906,15 @@ export class AmqpConnection {
     if (!channel.transacted) {
       throw new ChannelFault("PRECONDITION_FAILED - channel is not transactional", 406);
     }
+    // A timed-out consumer can leave its channel open. Check all staged tags
+    // before publishing, then keep the timers from reclaiming them during commit.
+    for (const tag of channel.transactionalDeliveryTags) {
+      const delivery = channel.unacked.get(tag);
+      if (delivery === undefined || delivery.timingOut) {
+        throw new ChannelFault("PRECONDITION_FAILED - delivery acknowledgement timed out", 406);
+      }
+    }
+    this.markDeliveriesSettling(channel, channel.transactionalDeliveryTags);
     const publications: BrokerPublishResult[] = [];
     for (const operation of channel.transactionOperations) {
       if (operation.type === "publish") {
@@ -4042,6 +4050,7 @@ export class AmqpConnection {
       isConnected: () => (
         !consumer.cancelled
         && channel.consumers.get(tag) === consumer
+        && !channel.closing
         && !channel.closed
         && !this.socket.destroyed
       ),
@@ -4514,7 +4523,8 @@ export class AmqpConnection {
       if (delivery.consumer !== undefined) {
         consumers.add(delivery.consumer);
       }
-      const queue = this.broker.getQueue(delivery.queueName, this.id);
+      const queue = this.broker.findDeliveryQueue(delivery.queueName, delivery.message);
+      if (queue === undefined) continue;
       if (queue.queueType === "stream") {
         const streamOffset = delivery.message.streamOffset;
         if (delivery.consumer !== undefined && streamOffset !== undefined) {
@@ -4587,27 +4597,23 @@ export class AmqpConnection {
     channel.outstandingCount = Math.max(0, channel.outstandingCount - 1);
   }
 
-  private markDeliveriesSettling(channel: ChannelState, tags: readonly bigint[]): void {
-    const consumers = new Set<ConsumerState>();
+  private markDeliveriesSettling(channel: ChannelState, tags: Iterable<bigint>): void {
     for (const tag of tags) {
       const delivery = channel.unacked.get(tag);
-      if (delivery === undefined) {
-        continue;
-      }
+      if (delivery === undefined || delivery.settling) continue;
       delivery.settling = true;
       this.clearDeliveryTimeout(delivery);
-      if (delivery.consumer !== undefined) {
-        consumers.add(delivery.consumer);
-      }
-    }
-    for (const consumer of consumers) {
-      this.scheduleConsumerTimeout(consumer);
     }
   }
 
   private scheduleConsumerTimeout(consumer: ConsumerState): void {
-    this.clearConsumerTimeout(consumer);
-    if (consumer.timeoutMs === undefined || consumer.timeoutInProgress) {
+    if (consumer.outstandingCount === 0) {
+      this.clearConsumerTimeout(consumer);
+      return;
+    }
+    // All deliveries of this consumer have the same timeout. Its current timer
+    // can wake early after an ack, but expiry rechecks every remaining deadline.
+    if (consumer.timeoutTimer !== undefined || consumer.timeoutMs === undefined || consumer.timeoutInProgress) {
       return;
     }
     let earliestDeadline: bigint | undefined;

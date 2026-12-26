@@ -99,7 +99,12 @@ export interface BrokerTraceContext {
 
 export const RABBITMQ_FIREHOSE_EXCHANGE = "amq.rabbitmq.trace";
 
+// Object spreads preserve this key for modified AMQP 1.0 deliveries. It stays
+// off the wire and out of the journal, and does not retain a deleted queue.
+const queueGeneration = Symbol("queueGeneration");
+
 export interface BrokerMessage {
+  [queueGeneration]?: symbol | string;
   readonly id: string;
   readonly body: Buffer;
   readonly properties: AmqpBasicProperties;
@@ -262,6 +267,7 @@ interface QuorumQueueCounts {
 }
 
 export interface QueueRecord {
+  readonly [queueGeneration]: symbol | string;
   readonly name: string;
   options: QueueOptions;
   readonly policyBaseArguments: AmqpFieldTable;
@@ -1215,6 +1221,7 @@ export class BrokerState {
       const ownerConnectionId = queueOptions.exclusive ? connectionId : undefined;
       const queueExpiresAt = nextQueueExpiration(queueOptions, 0);
       const queue: QueueRecord = {
+        [queueGeneration]: Symbol(name),
         name,
         options: queueOptions,
         policyBaseArguments,
@@ -2030,6 +2037,7 @@ export class BrokerState {
         throw new BrokerOperationError("Cluster metadata contains a non-quorum queue", 541);
       }
       queue = {
+        [queueGeneration]: groupId,
         name: storedQueue.name,
         options: queueOptions,
         policyBaseArguments,
@@ -2114,6 +2122,7 @@ export class BrokerState {
         throw new BrokerOperationError("Cluster metadata contains a non-stream queue", 541);
       }
       queue = {
+        [queueGeneration]: groupId,
         name: storedQueue.name,
         options: queueOptions,
         policyBaseArguments,
@@ -3174,6 +3183,13 @@ export class BrokerState {
 
   findQueue(name: string): QueueRecord | undefined {
     return this.queues.get(name);
+  }
+
+  // A delivery may outlive its queue. Cluster members share the same Raft group ID.
+  findDeliveryQueue(name: string, message: BrokerMessage): QueueRecord | undefined {
+    const queue = this.queues.get(name);
+    const generation = message[queueGeneration];
+    return generation === undefined || generation === queue?.[queueGeneration] ? queue : undefined;
   }
 
   async prepareQuorumQueueReplica(
@@ -4304,6 +4320,7 @@ export class BrokerState {
           body: Buffer.from(copy.body),
           ...(immediateDeliveryAllowed ? { immediateDeliveryAllowed: true } : {}),
         };
+        delete queuedCopy[queueGeneration];
         delete queuedCopy.quorumReadyAt;
         if (quorumReadyAt !== undefined) {
           queuedCopy.quorumReadyAt = quorumReadyAt;
@@ -5050,8 +5067,9 @@ export class BrokerState {
     const local: Array<(typeof deliveries)[number]> = [];
     const settlements = new Set<Promise<void>>();
     for (const delivery of deliveries) {
-      const queue = this.queues.get(delivery.queueName);
-      if (queue?.quorumGroupId === undefined) {
+      const queue = this.findDeliveryQueue(delivery.queueName, delivery.message);
+      if (queue === undefined) continue;
+      if (queue.quorumGroupId === undefined) {
         local.push(delivery);
         continue;
       }
@@ -5073,7 +5091,7 @@ export class BrokerState {
         readonly offset: bigint;
       }> = [];
       for (const delivery of local) {
-        const queue = this.queues.get(delivery.queueName);
+        const queue = this.findDeliveryQueue(delivery.queueName, delivery.message);
         if (queue?.queueType === "stream") {
           if (delivery.consumer !== undefined && delivery.message.streamOffset !== undefined) {
             streamDeliveries.push({ queue, consumer: delivery.consumer, offset: delivery.message.streamOffset });
@@ -5145,7 +5163,7 @@ export class BrokerState {
       readonly message: BrokerMessage;
     }>>();
     for (const delivery of deliveries) {
-      const queue = this.queues.get(delivery.queueName);
+      const queue = this.findDeliveryQueue(delivery.queueName, delivery.message);
       if (queue?.quorumStateMachine === undefined) {
         continue;
       }
@@ -5259,7 +5277,7 @@ export class BrokerState {
       const quorumDeliveriesToSettle: Array<{ queueName: string; message: BrokerMessage }> = [];
       const enqueuedAt = BigInt(Date.now());
       for (const delivery of deliveries) {
-        const source = this.queues.get(delivery.queueName);
+        const source = this.findDeliveryQueue(delivery.queueName, delivery.message);
         if (source === undefined || source.queueType === "stream") {
           continue;
         }
@@ -5408,13 +5426,13 @@ export class BrokerState {
   }
 
   async markDelivered(queueName: string, message: BrokerMessage): Promise<void> {
-    if (this.queues.get(queueName)?.quorumGroupId !== undefined) {
+    if (this.findDeliveryQueue(queueName, message)?.quorumGroupId !== undefined) {
       // The members recorded this with the claim.
       message.immediateDeliveryAllowed = false;
       return;
     }
     await this.transact(() => {
-      const queue = this.queues.get(queueName);
+      const queue = this.findDeliveryQueue(queueName, message);
       const isPersistent = queue?.queueType !== "stream"
         && (queue?.persistentMessages.has(message.id) ?? false);
       const storedMessage = isPersistent && queue?.quorumStateMachine !== undefined
@@ -5444,7 +5462,7 @@ export class BrokerState {
 
   async requeue(
     queueName: string,
-    messages: readonly BrokerMessage[],
+    deliveries: readonly BrokerMessage[],
     deliveryFailed = true,
     persistMessageUpdates = false,
     deferredToken?: string,
@@ -5456,6 +5474,9 @@ export class BrokerState {
     if (queue.queueType === "stream") {
       return;
     }
+    // A bulk nack or channel close can include several generations of one name.
+    const messages = deliveries.filter((message) => this.findDeliveryQueue(queueName, message) === queue);
+    if (messages.length === 0) return;
     if (queue.quorumStateMachine !== undefined) {
       const limitDeadLetters = queue.deadLetterStrategy === "at-least-once"
         && deliveryFailed
@@ -5477,6 +5498,7 @@ export class BrokerState {
       const discarded = requeueMessages.length === 0
         ? []
         : await this.transact(() => {
+          if (this.queues.get(queueName) !== queue) return { apply: () => [] };
           const nowMs = BigInt(Date.now());
           const returnedMessages = requeueMessages.flatMap((message) => {
             if (message.quorumDelivery === undefined) {
@@ -5539,7 +5561,7 @@ export class BrokerState {
       await this.dispatch(queue);
       return;
     }
-    for (const message of [...messages].reverse()) {
+    for (const message of messages.reverse()) {
       message.redelivered = true;
       insertQueueMessage(queue, message, true);
     }
@@ -5636,6 +5658,7 @@ export class BrokerState {
         ? readQueueConsumerTimeout(queue.options.arguments)
         : undefined;
       if (message !== undefined) {
+        message[queueGeneration] = queue[queueGeneration];
         await this.publishFirehoseEvent("deliver", message.exchange, queue.name, message, traceContext);
       }
       return message === undefined
@@ -5875,6 +5898,7 @@ export class BrokerState {
         throw new BrokerOperationError("Quorum queues cannot be auto-delete", 406);
       }
       const queue: QueueRecord = {
+        [queueGeneration]: Symbol(stored.name),
         name: stored.name,
         options,
         policyBaseArguments,
@@ -7000,6 +7024,7 @@ export class BrokerState {
         if (message === undefined) {
           break;
         }
+        message[queueGeneration] = queue[queueGeneration];
         message.immediateDeliveryAllowed = false;
         consumer.beginDelivery();
         try {
@@ -7013,7 +7038,12 @@ export class BrokerState {
           if (!consumer.noAck) {
             await this.markDelivered(queue.name, message);
           }
-          await consumer.deliver(queue.name, message);
+          // A channel can close while the broker records the claim. Only hand
+          // the message off if the consumer can still track its settlement.
+          if (consumer.isConnected()) {
+            await consumer.deliver(queue.name, message);
+            continue;
+          }
         } catch (error) {
           if (this.queues.get(queue.name) === queue) {
             if (queue.quorumStateMachine !== undefined) {
@@ -7026,6 +7056,7 @@ export class BrokerState {
         } finally {
           consumer.endDelivery();
         }
+        await this.requeue(queue.name, [message], false);
       }
     } finally {
       queue.pumping = false;
@@ -7050,10 +7081,12 @@ export class BrokerState {
       for (const message of messages) {
         // The consumer may have gone while the messages were on their way.
         if (!queue.consumers.includes(consumer) || !consumer.isConnected()) break;
+        message[queueGeneration] = queue[queueGeneration];
         message.immediateDeliveryAllowed = false;
         consumer.beginDelivery();
         try {
           await this.publishFirehoseEvent("deliver", message.exchange, queue.name, message, consumer.traceContext);
+          if (!consumer.isConnected()) break;
           await consumer.deliver(queue.name, message);
           delivered += 1;
         } finally {

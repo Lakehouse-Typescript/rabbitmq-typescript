@@ -2149,8 +2149,10 @@ test("expires quorum messages across priority levels", async () => {
         expiration: "30",
       });
 
-      await pause(75);
-      assert.equal((await channel.checkQueue("quorum-priority-expiration")).messageCount, 1);
+      await waitForAsyncCondition(
+        async () => (await channel.checkQueue("quorum-priority-expiration")).messageCount === 1,
+        "the low-priority message did not expire behind the high-priority message",
+      );
       const highPriority = await channel.get("quorum-priority-expiration");
       assert.equal(highPriority.content.toString(), "high");
       assert.equal(await channel.get("quorum-priority-expiration"), false);
@@ -3013,6 +3015,198 @@ test("exclusive consumers block every other consumer until they are cancelled", 
       await queueOwner.close();
     }
   });
+});
+
+async function withDeliveryChannels(run, serverOptions) {
+  await withServer(async ({ host, port, server }) => {
+    const connection = await connect(host, port);
+    try {
+      const admin = await connection.createChannel();
+      const channel = await connection.createChannel();
+      await run({ admin, channel, broker: server.broker });
+    } finally {
+      await connection.close();
+    }
+  }, serverOptions);
+}
+
+for (const action of ["nackAll", "recover", "close"]) {
+  test(`isolates mixed deliveries across queue recreation on ${action}`, async () => {
+    await withDeliveryChannels(async ({ admin, channel }) => {
+      const { queue } = await admin.assertQueue("recreated");
+      channel.sendToQueue(queue, Buffer.from("old"));
+      assert.ok(await channel.get(queue));
+
+      await admin.deleteQueue(queue);
+      await admin.assertQueue(queue);
+      for (const body of ["first", "second"]) {
+        channel.sendToQueue(queue, Buffer.from(body));
+        assert.ok(await channel.get(queue));
+      }
+      if (action === "nackAll") channel.nackAll(true);
+      if (action === "recover") await channel.recover();
+      await channel.close();
+
+      for (const body of ["first", "second"]) {
+        const message = await admin.get(queue, { noAck: true });
+        assert.equal(message.content.toString(), body);
+        assert.equal(message.fields.redelivered, true);
+      }
+      assert.equal(await admin.get(queue), false);
+    });
+  });
+}
+
+test("does not dead-letter a cancelled consumer's delivery through a replacement queue", { timeout: 5000 }, async () => {
+  await withDeliveryChannels(async ({ admin, channel }) => {
+    const { queue } = await admin.assertQueue("old-source");
+    const dead = await admin.assertQueue("replacement-dead");
+    const delivered = Promise.withResolvers();
+    await channel.consume(queue, (message) => {
+      if (message !== null) delivered.resolve(message);
+    });
+    admin.sendToQueue(queue, Buffer.from("old"));
+    const old = await delivered.promise;
+    await selectTransactions(channel);
+    channel.reject(old, false);
+    await admin.deleteQueue(queue);
+    await admin.assertQueue(queue, {
+      arguments: { "x-dead-letter-exchange": "", "x-dead-letter-routing-key": dead.queue },
+    });
+    await commitTransaction(channel);
+
+    admin.sendToQueue(queue, Buffer.from("new"));
+    admin.reject(await admin.get(queue), false);
+    const rejected = await admin.get(dead.queue, { noAck: true });
+    assert.equal(rejected.content.toString(), "new");
+    assert.equal(await admin.get(dead.queue), false);
+  });
+});
+
+test("recovers live deliveries when a different queue was deleted", async () => {
+  await withDeliveryChannels(async ({ channel }) => {
+    for (const name of ["gone", "live"]) {
+      await channel.assertQueue(name);
+      channel.sendToQueue(name, Buffer.from(name));
+      assert.ok(await channel.get(name));
+    }
+    await channel.deleteQueue("gone");
+    await channel.recover();
+    const message = await channel.get("live", { noAck: true });
+    assert.equal(message.content.toString(), "live");
+    assert.equal(message.fields.redelivered, true);
+  });
+});
+
+test("ignores a late classic acknowledgement after replacement by a quorum queue", async () => {
+  await withDeliveryChannels(async ({ channel, broker }) => {
+    const { queue } = await channel.assertQueue("change-type");
+    channel.sendToQueue(queue, Buffer.from("classic"));
+    await channel.checkQueue(queue);
+    const old = await broker.takeMessage(queue, "reader");
+    assert.ok(old.message);
+    await channel.deleteQueue(queue);
+    await channel.assertQueue(queue, { arguments: { "x-queue-type": "quorum" } });
+    channel.sendToQueue(queue, Buffer.from("quorum"));
+    const current = await channel.get(queue);
+    await broker.acknowledge([{ queueName: queue, message: old.message }]);
+    channel.nack(current);
+    const redelivery = await channel.get(queue, { noAck: true });
+    assert.equal(redelivery.content.toString(), "quorum");
+    assert.equal(redelivery.fields.redelivered, true);
+  });
+});
+
+for (const type of ["classic", "quorum"]) {
+  test(`returns a claimed ${type} message if the channel closes before delivery`, { timeout: 5000 }, async (t) => {
+    await withServer(async ({ server, host, port }) => {
+      const publisher = await connect(host, port);
+      const consumer = await connect(host, port);
+      const claimed = Promise.withResolvers();
+      const resume = Promise.withResolvers();
+      const markDelivered = server.broker.markDelivered.bind(server.broker);
+      t.mock.method(server.broker, "markDelivered", async (...args) => {
+        await markDelivered(...args);
+        claimed.resolve();
+        await resume.promise;
+      });
+      try {
+        const admin = await publisher.createChannel();
+        const channel = await consumer.createChannel();
+        const { queue } = await admin.assertQueue("close-before-delivery", {
+          arguments: { "x-queue-type": type },
+        });
+        await channel.consume(queue, (message) => assert.equal(message, null));
+        admin.sendToQueue(queue, Buffer.from("pending"));
+        await claimed.promise;
+        await channel.close();
+        resume.resolve();
+
+        const returned = await admin.get(queue, { noAck: true });
+        assert.ok(returned);
+        assert.equal(returned.content.toString(), "pending");
+        assert.equal(await admin.get(queue), false);
+      } finally {
+        resume.resolve();
+        await Promise.all([publisher.close(), consumer.close()]);
+      }
+    });
+  });
+}
+
+test("fails a transaction before publishing if a staged acknowledgement timed out", { timeout: 5000 }, async (t) => {
+  await withDeliveryChannels(async ({ admin, channel }) => {
+    channel.on("error", () => undefined);
+    const input = await admin.assertQueue("tx-input", { arguments: { "x-queue-type": "quorum" } });
+    const output = await admin.assertQueue("tx-output");
+    const delivered = Promise.withResolvers();
+    const cancelled = once(channel, "cancel");
+    await selectTransactions(channel);
+    await channel.consume(input.queue, (message) => {
+      if (message !== null) delivered.resolve(message);
+    });
+    let now = Date.now();
+    t.mock.method(Date, "now", () => now);
+    admin.sendToQueue(input.queue, Buffer.from("work"));
+    channel.ack(await delivered.promise);
+    channel.sendToQueue(output.queue, Buffer.from("result"));
+    await channel.checkQueue(output.queue);
+    now += 100;
+    await cancelled;
+
+    await assert.rejects(commitTransaction(channel), (error) => (
+      error.code === 406 && error.message.includes("timed out")
+    ));
+    assert.equal(await admin.get(output.queue), false);
+    const retry = await admin.get(input.queue, { noAck: true });
+    assert.equal(retry.content.toString(), "work");
+    assert.equal(retry.fields.redelivered, true);
+    assert.equal(await admin.get(input.queue), false);
+  }, { consumerTimeoutMs: 100 });
+});
+
+test("protects staged deliveries from timeout during a slow commit", { timeout: 5000 }, async (t) => {
+  await withDeliveryChannels(async ({ admin, channel, broker }) => {
+    const input = await admin.assertQueue("slow-input", { arguments: { "x-queue-type": "quorum" } });
+    const output = await admin.assertQueue("slow-output");
+    await selectTransactions(channel);
+    let now = Date.now();
+    t.mock.method(Date, "now", () => now);
+    admin.sendToQueue(input.queue, Buffer.from("work"));
+    channel.ack(await channel.get(input.queue));
+    channel.sendToQueue(output.queue, Buffer.from("result"));
+
+    const publish = broker.publish.bind(broker);
+    t.mock.method(broker, "publish", async (...args) => {
+      now += 100;
+      await pause(150);
+      return publish(...args);
+    });
+    await commitTransaction(channel);
+    assert.equal(await admin.get(input.queue), false);
+    const result = await admin.get(output.queue, { noAck: true });
+    assert.equal(result.content.toString(), "result");
+  }, { consumerTimeoutMs: 100 });
 });
 
 test("notifies capable consumers when a queue is deleted and accepts a later cancel", async () => {
@@ -5855,7 +6049,7 @@ test("continues a dead-letter cycle when a consumer rejects a message", async ()
   });
 });
 
-test("expires messages using the shortest queue or per-message TTL per destination", async () => {
+test("expires messages using the shortest queue or per-message TTL per destination", async (t) => {
   await withServer(async ({ host, port }) => {
     const connection = await connect(host, port);
     try {
@@ -5880,6 +6074,8 @@ test("expires messages using the shortest queue or per-message TTL per destinati
       });
       await channel.bindQueue(fastQueue.queue, "ttl-routing", "work");
       await channel.bindQueue(slowQueue.queue, "ttl-routing", "work");
+      let now = Date.now();
+      t.mock.method(Date, "now", () => now);
       await new Promise((resolve, reject) => {
         channel.publish("ttl-routing", "work", Buffer.from("expires-per-queue"), {
           deliveryMode: 2,
@@ -5887,8 +6083,8 @@ test("expires messages using the shortest queue or per-message TTL per destinati
         }, (error) => error ? reject(error) : resolve());
       });
 
-      await pause(180);
-      assert.equal((await channel.checkQueue(fastQueue.queue)).messageCount, 0);
+      now += 100;
+      assert.equal(await channel.get(fastQueue.queue), false);
       assert.equal((await channel.checkQueue(slowQueue.queue)).messageCount, 1);
       assert.equal((await channel.checkQueue(expiredQueue.queue)).messageCount, 1);
       const firstDeath = await channel.get(expiredQueue.queue, { noAck: true });
@@ -5897,8 +6093,8 @@ test("expires messages using the shortest queue or per-message TTL per destinati
       assert.equal(firstDeath.properties.headers["x-death"][0].reason, "expired");
       assert.equal(firstDeath.properties.headers["x-death"][0]["original-expiration"], "250");
 
-      await pause(180);
-      assert.equal((await channel.checkQueue(slowQueue.queue)).messageCount, 0);
+      now += 150;
+      assert.equal(await channel.get(slowQueue.queue), false);
       assert.equal((await channel.checkQueue(expiredQueue.queue)).messageCount, 1);
       const secondDeath = await channel.get(expiredQueue.queue, { noAck: true });
       assert.ok(secondDeath);

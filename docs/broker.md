@@ -67,8 +67,13 @@ Setting `allowDeprecatedQueueMasterLocator: true` permits the legacy
 removed when their last outgoing binding disappears. Queue and exchange deletion, along
 with queue unbinding, are idempotent when a resource or binding is already absent.
 Clients advertising `consumer_cancel_notify` receive `basic.cancel` when a queue
-deletion removes their consumer, after any delivery already in flight completes. Channel
-flow follows RabbitMQ 4.4.2 method responses, acknowledging `active=true` and returning
+deletion removes their consumer, after any delivery already in flight completes.
+If a queue name is reused, late acknowledgements, rejections and redeliveries from
+the deleted queue cannot change the replacement queue or use its dead-letter exchange.
+If the channel closes while the broker prepares a delivery, the broker returns the
+claimed message to its original queue if that queue still exists.
+
+Channel flow follows RabbitMQ 4.4.2 method responses, acknowledging `active=true` and returning
 `NOT_IMPLEMENTED` for `active=false`. Channel transactions batch message publishes and
 acknowledgements or rejections until commit,
 and rollback clears the staged work. `tx.commit-ok` is sent once the messages are stored,
@@ -93,6 +98,12 @@ deliveries are returned for redelivery, and clients advertising `consumer_cancel
 receive a cancellation notification for a timed-out consumer. Manually acknowledged
 `basic.get` deliveries use the queue and server timeout settings as well. A timed-out
 `basic.get` returns its delivery and closes the channel with `PRECONDITION_FAILED`.
+
+Staging an acknowledgement or rejection does not pause its timeout. If a consumer
+times out and its channel stays open, the client can roll back the transaction.
+Trying to commit a timed-out delivery closes the channel with `PRECONDITION_FAILED`
+before the broker publishes any staged messages. Once commit starts with valid
+deliveries, their timers cannot reclaim them while the broker stores the messages.
 
 ## Resource alarms
 
