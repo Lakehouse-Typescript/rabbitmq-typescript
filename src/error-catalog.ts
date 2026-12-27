@@ -13,3 +13,4 @@ export {
   RabbitMqRaftGroupError,
   RabbitMqStreamQueueStateMachineError,
 } from './error-definitions.js';
+export { isBrokerOperationError } from './error-definitions.js';

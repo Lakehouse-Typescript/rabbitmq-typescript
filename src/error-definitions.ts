@@ -64,3 +64,19 @@ export class RabbitMqStreamQueueStateMachineError extends Error {
     this.name = 'RabbitMqStreamQueueStateMachineError';
   }
 }
+
+/** Match BrokerOperationError and optionally narrow its replyCode. */
+export function isBrokerOperationError<
+  Value extends BrokerOperationError['replyCode'],
+>(
+  error: unknown, code: Value, ...others: Value[]
+): error is BrokerOperationError & { readonly replyCode: Value };
+export function isBrokerOperationError(
+  error: unknown, ...codes: BrokerOperationError['replyCode'][]
+): error is BrokerOperationError;
+export function isBrokerOperationError(
+  error: unknown, ...codes: BrokerOperationError['replyCode'][]
+): error is BrokerOperationError {
+  return error instanceof BrokerOperationError &&
+    (codes.length === 0 || codes.includes(error.replyCode));
+}

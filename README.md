@@ -84,6 +84,12 @@ Use `await using` with `RabbitMqServer` to call `close()` on scope exit.
 Keep the broker in scope while clients are connected. Leaving the scope waits for broker
 shutdown.
 
+## Narrow caught errors
+
+Import `isBrokerOperationError` from `rabbitmq-typescript/errors`.
+`isBrokerOperationError(error, 404)` narrows `error.replyCode` to `404`. Pass
+several values to match any of them, or just `error` to match the class.
+
 ## Development
 
 ```sh
