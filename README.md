@@ -77,6 +77,13 @@ from `rabbitmq-typescript/broker`. Call `await server.listen()` before connectin
 clients and `await server.close()` when the owner shuts down. For frame handling,
 use the matching `rabbitmq-typescript/protocol/*` entry point.
 
+## Resource cleanup
+
+Use `await using` with `RabbitMqServer` to call `close()` on scope exit.
+
+Keep the broker in scope while clients are connected. Leaving the scope waits for broker
+shutdown.
+
 ## Development
 
 ```sh
