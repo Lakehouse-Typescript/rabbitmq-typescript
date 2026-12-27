@@ -29,7 +29,7 @@ export const DEFAULT_FIELD_TABLE_MAX_BYTES = 16 * 1024 * 1024;
 export const DEFAULT_FIELD_TABLE_MAX_DEPTH = 32;
 export const DEFAULT_FIELD_TABLE_MAX_ENTRIES = 65_536;
 
-const UTF8_DECODER = new TextDecoder("utf-8", { fatal: true });
+const UTF8_DECODER = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 
 interface CodecLimits {
   readonly maxBytes: number;

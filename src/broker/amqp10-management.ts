@@ -8,6 +8,8 @@ import type { AmqpFieldTable, AmqpFieldValue } from "../protocol/amqp091/field-t
 import { BrokerOperationError, type BrokerState, type ExchangeRecord } from "./state.js";
 import { erlangPhash2Range32, type ErlangHashTerm } from "./consistent-hash.js";
 
+const UTF8_DECODER = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+
 export interface RabbitMqAmqp10ManagementContext {
   readonly broker: BrokerState;
   readonly connectionId: string;
@@ -611,7 +613,7 @@ function fieldValueToAmqpValue(value: AmqpFieldValue): Amqp10Value {
     case "longstr": {
       if (typeof value.value === "string") return { type: "string", value: value.value };
       try {
-        return { type: "string", value: new TextDecoder("utf-8", { fatal: true }).decode(value.value) };
+        return { type: "string", value: UTF8_DECODER.decode(value.value) };
       } catch {
         return { type: "binary", value: value.value };
       }

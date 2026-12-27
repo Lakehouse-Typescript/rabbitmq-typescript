@@ -8,7 +8,7 @@ import type { AmqpBasicProperties } from "../protocol/amqp091/content.js";
 import type { AmqpFieldEntry, AmqpFieldTable, AmqpFieldValue } from "../protocol/amqp091/field-table.js";
 import type { BrokerMessage } from "./state.js";
 
-const UTF8_DECODER = new TextDecoder("utf-8", { fatal: true });
+const UTF8_DECODER = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 
 export interface RabbitMqAmqp10MessageContent {
   readonly body: Buffer;

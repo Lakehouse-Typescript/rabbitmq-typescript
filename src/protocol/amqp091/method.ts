@@ -53,7 +53,7 @@ interface MethodCursor {
 
 const definitionsByName = AMQP_METHOD_DEFINITIONS as unknown as Readonly<Record<string, MethodDefinition>>;
 const definitionsById = new Map<string, string>();
-const UTF8_DECODER = new TextDecoder("utf-8", { fatal: true });
+const UTF8_DECODER = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 
 for (const [name, definition] of Object.entries(definitionsByName)) {
   const key = makeIdKey(definition.classId, definition.methodId);

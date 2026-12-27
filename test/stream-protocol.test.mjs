@@ -110,14 +110,14 @@ test("encodes nullable RabbitMQ Stream bytes and strings and counted arrays", ()
   const writer = new RabbitMqStreamWriter()
     .writeBytes(Buffer.from([0, 0xff]))
     .writeBytes(null)
-    .writeString("café")
+    .writeString("\uFEFFcafé")
     .writeString(null)
     .writeArray([4, 9, 16], (output, value) => output.writeUint16(value));
   const reader = new RabbitMqStreamReader(writer.toBuffer());
 
   assert.deepEqual(reader.readBytes(), Buffer.from([0, 0xff]));
   assert.equal(reader.readBytes(), null);
-  assert.equal(reader.readString(), "café");
+  assert.equal(reader.readString(), "\uFEFFcafé");
   assert.equal(reader.readString(), null);
   assert.deepEqual(reader.readArray((input) => input.readUint16()), [4, 9, 16]);
   reader.expectEnd();

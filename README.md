@@ -42,6 +42,10 @@ to send a message and read back `Hello from RabbitMQ`. Press Ctrl+C in the
 first terminal to close the broker. Restart in the same directory to reuse
 `rabbitmq-data`.
 
+For tests running in parallel, use `port: 0` and give each broker a
+separate temporary `dataDirectory`. Connect the client to the `port` returned
+by `listen()`. Await `server.close()` before removing that directory.
+
 ## Guides
 
 [Guide index](docs/index.md)

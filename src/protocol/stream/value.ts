@@ -1,5 +1,7 @@
 import { RabbitMqStreamProtocolError } from "./frame.js";
 
+const UTF8_DECODER = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+
 export const MAX_RABBITMQ_STREAM_ARRAY_ELEMENTS = 1_000_000;
 
 export class RabbitMqStreamWriter {
@@ -168,7 +170,7 @@ export class RabbitMqStreamReader {
       throw new RabbitMqStreamProtocolError("RabbitMQ Stream string length must be -1 or non-negative");
     }
     try {
-      return new TextDecoder("utf-8", { fatal: true }).decode(this.takeBytes(length));
+      return UTF8_DECODER.decode(this.takeBytes(length));
     } catch (error) {
       if (error instanceof RabbitMqStreamProtocolError) throw error;
       throw new RabbitMqStreamProtocolError("RabbitMQ Stream string contains invalid UTF-8");

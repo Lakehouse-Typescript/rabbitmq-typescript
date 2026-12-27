@@ -4,7 +4,7 @@ import type { Amqp10Value } from "../protocol/amqp10/value.js";
 const MAX_EXPRESSION_LENGTH = 4_096;
 const MAX_TOKENS = 200;
 const MAX_LIKE_SUBJECT_BYTES = 4_096;
-const UTF8_DECODER = new TextDecoder("utf-8", { fatal: true });
+const UTF8_DECODER = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 
 type SqlValue = undefined | boolean | string | number | bigint | Buffer | SqlOpaqueValue;
 

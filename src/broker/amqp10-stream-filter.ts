@@ -26,7 +26,7 @@ export interface RabbitMqAmqp10FilterMessage {
 }
 
 const MAX_FILTER_FIELDS = 16;
-const UTF8_DECODER = new TextDecoder("utf-8", { fatal: true });
+const UTF8_DECODER = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 
 export function parseRabbitMqAmqp10PropertyFilter(value: Amqp10Value): RabbitMqAmqp10PropertyFilter | undefined {
   if (value.type !== "described" || value.value.type !== "map" || value.value.value.length === 0) {

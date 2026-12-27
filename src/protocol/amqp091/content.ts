@@ -11,6 +11,8 @@ import {
   type FrameCodecOptions,
 } from "./frame.js";
 
+const UTF8_DECODER = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+
 export interface AmqpBasicProperties {
   readonly contentType?: string;
   readonly contentEncoding?: string;
@@ -222,7 +224,7 @@ function readShortString(buffer: Buffer, cursor: { offset: number }): string {
   const bytes = buffer.subarray(cursor.offset, cursor.offset + length);
   cursor.offset += length;
   try {
-    return new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+    return UTF8_DECODER.decode(bytes);
   } catch {
     throw new RangeError("AMQP basic property string is not valid UTF-8");
   }

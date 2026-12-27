@@ -117,3 +117,12 @@ test("rejects malformed and trailing property bytes", () => {
   const truncatedContentType = Buffer.from("003c000000000000000000008000", "hex");
   assert.throws(() => decodeContentHeader(truncatedContentType), /truncated/);
 });
+
+test("keeps leading U+FEFF in AMQP message IDs and header names", () => {
+  const properties = {
+    messageId: "\uFEFF123",
+    headers: [["\uFEFFid", { type: "unsignedInt", value: 42 }]],
+  };
+  const bytes = encodeContentHeader({ classId: 60, weight: 0, bodySize: 0n, properties });
+  assert.deepEqual(decodeContentHeader(bytes).properties, properties);
+});
