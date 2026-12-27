@@ -68,8 +68,9 @@ removed when their last outgoing binding disappears. Queue and exchange deletion
 with queue unbinding, are idempotent when a resource or binding is already absent.
 Clients advertising `consumer_cancel_notify` receive `basic.cancel` when a queue
 deletion removes their consumer, after any delivery already in flight completes.
-If a queue name is reused, late acknowledgements, rejections and redeliveries from
-the deleted queue cannot change the replacement queue or use its dead-letter exchange.
+When a queue name is reused, the broker isolates the replacement queue and its
+dead-letter exchange from late acknowledgements, rejections and redeliveries for
+the original queue.
 If the channel closes while the broker prepares a delivery, the broker returns the
 claimed message to its original queue if that queue still exists.
 
@@ -99,17 +100,17 @@ receive a cancellation notification for a timed-out consumer. Manually acknowled
 `basic.get` deliveries use the queue and server timeout settings as well. A timed-out
 `basic.get` returns its delivery and closes the channel with `PRECONDITION_FAILED`.
 
-Staging an acknowledgement or rejection does not pause its timeout. If a consumer
+The timeout continues while an acknowledgement or rejection is staged. If a consumer
 times out and its channel stays open, the client can roll back the transaction.
 Trying to commit a timed-out delivery closes the channel with `PRECONDITION_FAILED`
 before the broker publishes any staged messages. Once commit starts with valid
-deliveries, their timers cannot reclaim them while the broker stores the messages.
+deliveries, the broker protects those deliveries from timeout until storage finishes.
 
 ## Resource alarms
 
 The server monitors process resident memory and available disk space. The memory
 watermark defaults to 60% of the runtime's constrained memory limit, or 60% of host
-memory when no constrained limit is reported. Set `memoryHighWatermarkBytes` to provide
+memory when the runtime omits that limit. Set `memoryHighWatermarkBytes` to provide
 an absolute byte threshold. When `dataDirectory` is configured, the disk free-space
 threshold defaults to 50,000,000 bytes. Set `diskFreeLimitBytes` to choose another
 threshold. When a configured threshold is crossed, publishing connections receive
@@ -196,8 +197,7 @@ outstanding token claims.
 The `x-modulus-hash` exchange selects one bound queue or exchange for each message.
 It hashes the ordered routing-key list with RabbitMQ's Erlang `phash2` function in the
 `2^27` range, then indexes the sorted destination list. Exchange destinations sort
-before queues, and names follow binary ordering. Binding key text does not alter the
-candidate list. Each distinct binding adds a candidate slot, so repeated bindings to
+before queues, and names follow binary ordering. Candidate selection is independent of binding key text. Each distinct binding adds a candidate slot, so repeated bindings to
 one destination provide weighted routing. When no destinations are bound, the
 alternate exchange handles the message.
 
@@ -283,9 +283,8 @@ queue until every routed target queue accepts the transfer. Pending messages rem
 included in the source queue's configured `x-max-length` and `x-max-length-bytes` limits,
 and the broker retries transfers when a target is unavailable or declines a message.
 
-Retries provide at-least-once delivery, so a target can receive a duplicate when it has
-accepted a message and the source confirmation is not recorded. Idempotent handling in
-dead-letter consumers makes this delivery behavior straightforward to accommodate. See
+Use idempotent dead-letter consumers for at-least-once delivery. A retry can deliver a
+message twice if the target accepts it before the source records the confirmation. See
 the [RabbitMQ quorum queue documentation](https://www.rabbitmq.com/docs/quorum-queues)
 for the strategy's guarantees and configuration.
 
@@ -294,10 +293,10 @@ for the strategy's guarantees and configuration.
 The data directory is locked while the broker is open and the journal is compacted into
 a checkpoint when the broker closes. Keep `rabbitmq-typescript.journal.progress` with
 the journal in backups. After each group of writes the broker syncs a receipt for the
-durable prefix before confirming messages. Startup refuses an incomplete or changed
-prefix. Older journals acquire a receipt on first open. Restore the complete directory
-from one consistent backup if progress verification fails. Rolling back both files
-together cannot be detected locally.
+durable prefix before confirming messages. Startup requires a complete prefix that
+matches the receipt. Older journals acquire a receipt on first open. Restore the full
+directory from one consistent backup if verification fails. Use an external record
+to detect a rollback of both files together.
 
 The broker sends a publisher confirm for a persistent message after the message is synced to
 disk. Messages that arrive during a sync share the next one, so publishers that keep several
@@ -341,20 +340,19 @@ const server = createRabbitMqServer({
 await server.listen();
 ```
 
-Run the same broker version on every member: the peer protocol has no compatibility between
-versions. A starting node waits for a majority of the members before `listen()` resolves, so
+The peer protocol requires matching broker versions on every member. A starting node waits for a majority of the members before `listen()` resolves, so
 the nodes can start in any order. `cluster.startTimeoutMs` limits the wait, which is five
 minutes by default.
 
 A message in a clustered queue is confirmed when a majority of the queue's members has synced
-it to disk. If the leader fails, the other nodes send the messages that were not confirmed yet
-to the next leader, where each one is stored once. The queue's members apply
+it to disk. During failover, the other nodes forward unconfirmed messages to the next
+leader, which stores each one once. The queue's members apply
 `x-max-length` and `x-max-length-bytes` themselves, so the limits also hold when several nodes
 publish at the same time.
 
-The Raft log of a clustered queue or stream is not compacted. Its files, and the time a node
-needs to start, grow with every message that the queue has ever carried, also after the
-messages were acknowledged. Deleting the queue removes its log.
+The Raft log retains the full history of a clustered queue or stream, including
+acknowledged messages. Budget disk space and startup time for all messages ever
+published to the queue. Deleting the queue removes its log.
 
 Use the same member addresses on each server and give each node its own data directory
 and certificate. Set `x-quorum-initial-group-size` on a queue to choose how many

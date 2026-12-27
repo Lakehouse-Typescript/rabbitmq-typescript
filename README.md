@@ -4,11 +4,13 @@ Run a RabbitMQ-compatible message broker in Node.js and route messages over AMQP
 
 Node.js 22.15.0+ · [`rabbitmq-typescript` on npm][lh-pkg] · [Ecosystem][lh-hub]
 
-[Quick start](#quick-start) · [Features](https://github.com/Lakehouse-Typescript/rabbitmq-typescript/blob/main/FEATURES.md) · [Guides](#guides) · [Development](#development) · [License](#license)
+[Quick start](#quick-start) · [Embedded broker](#embed-the-broker) · [Features](https://github.com/Lakehouse-Typescript/rabbitmq-typescript/blob/main/FEATURES.md) · [Guides](#guides) · [Development](#development) · [License](#license)
 
 ## Quick start
 
-Use Node.js 22.15 or later. Install the package, then save the following as `server.mjs`.
+Start a broker on loopback, then use the [publish and consume guide](docs/publish-consume.md)
+to send and receive a message. With Node.js 22.15 or later, install the package
+and save the example as `server.mjs`.
 
 ```sh
 npm install rabbitmq-typescript
@@ -37,8 +39,8 @@ process.once("SIGTERM", shutdown);
 ```
 
 Run `node server.mjs` and wait for `AMQP listening on 127.0.0.1:5672`.
-In a second terminal, follow the [publish and consume guide](docs/publish-consume.md)
-to send a message and read back `Hello from RabbitMQ`. Press Ctrl+C in the
+Run the guide’s client in a second terminal. It prints `Hello from RabbitMQ`.
+Press Ctrl+C in the
 first terminal to close the broker. Restart in the same directory to reuse
 `rabbitmq-data`.
 

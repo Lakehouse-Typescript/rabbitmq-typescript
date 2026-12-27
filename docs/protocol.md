@@ -54,7 +54,7 @@ The default `refuse-connection` policy rejects a live duplicate with an
 `close-existing` with the `sole-connection-enforcement-policy` property. That policy
 closes the current connection with `amqp:resource-locked` and admits its replacement.
 Clustered brokers replicate connection ownership and check the owning node when
-evaluating a live connection. If the owning node does not answer, weak detection allows
+evaluating a live connection. If the owning node times out, weak detection allows
 the new connection to claim the container ID.
 
 AMQP 1.0 sender and receiver links support RabbitMQ address v2 queue and exchange

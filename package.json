@@ -40,6 +40,8 @@
       "default": "./vendor/raft-logic/index.mjs"
     }
   },
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
   "exports": {
     "./errors": {
       "types": "./dist/error-catalog.d.ts",
@@ -68,7 +70,8 @@
     "./protocol/stream": {
       "types": "./dist/protocol/stream/index.d.ts",
       "import": "./dist/protocol/stream/index.js"
-    }
+    },
+    "./package.json": "./package.json"
   },
   "scripts": {
     "lint": "npm run lint:errors",
