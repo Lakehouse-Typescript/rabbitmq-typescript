@@ -23,7 +23,8 @@ const server = createRabbitMqServer({
   dataDirectory: "./rabbitmq-data",
 });
 
-await server.listen();
+const { address, port } = await server.listen();
+console.log(`AMQP listening on ${address}:${port}`);
 
 const shutdown = () => {
   server.close().catch((error) => {
@@ -35,8 +36,11 @@ process.once("SIGINT", shutdown);
 process.once("SIGTERM", shutdown);
 ```
 
-Start the broker with `node server.mjs`. The [publish and consume guide](docs/publish-consume.md)
-connects an AMQP client and sends a message.
+Run `node server.mjs` and wait for `AMQP listening on 127.0.0.1:5672`.
+In a second terminal, follow the [publish and consume guide](docs/publish-consume.md)
+to send a message and read back `Hello from RabbitMQ`. Press Ctrl+C in the
+first terminal to close the broker. Restart in the same directory to reuse
+`rabbitmq-data`.
 
 ## Guides
 
