@@ -287,3 +287,27 @@ test("MQTT PUBLISH encoder and decoder round trip all supported QoS levels", () 
     assert.deepEqual(decoded.payload, Buffer.from("yes"));
   }
 });
+
+test("a decoder owns fragmented input and preserves unread packets across pushes", () => {
+  const decoder = new MqttPacketDecoder();
+  const body = Buffer.alloc(80_000, 42);
+  const packet = encodeMqttPacket(MqttControlPacketType.Publish, 0, body);
+  const ping = Buffer.from([0xc0, 0]);
+  const chunk = Buffer.concat([ping, packet, ping, ping.subarray(0, 1)]);
+  assert.equal(decoder.pushNext(chunk).type, MqttControlPacketType.Pingreq);
+  chunk.fill(0);
+  const first = decoder.pushNext();
+  assert.equal(decoder.pushNext().type, MqttControlPacketType.Pingreq);
+  assert.equal(decoder.pushNext(), undefined);
+  assert.equal(decoder.pushNext(ping.subarray(1)).type, MqttControlPacketType.Pingreq);
+  const scratch = Buffer.alloc(257);
+  for (let offset = 0; offset < packet.length; offset += scratch.length) {
+    const n = packet.copy(scratch, 0, offset);
+    const result = decoder.pushNext(scratch.subarray(0, n));
+    scratch.fill(0);
+    if (offset + n === packet.length) assert.deepEqual(result.body, body);
+    else assert.equal(result, undefined);
+  }
+  decoder.finish();
+  assert.deepEqual(first.body, body);
+});

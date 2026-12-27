@@ -93,6 +93,17 @@ npm run typecheck
 npm test
 ```
 
+### Decode a fragmented message
+
+A single socket read can contain several packets or just part of one. The
+MQTT tests reuse a scratch buffer across fragments and check that each
+decoded body retains its original bytes.
+
+```sh
+npm run build
+node --test test/mqtt-protocol.test.mjs
+```
+
 ## License
 
 Apache License 2.0. See [LICENSE](LICENSE).

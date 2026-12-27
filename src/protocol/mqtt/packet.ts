@@ -1,3 +1,4 @@
+import { PendingBytes } from "../pending-bytes.js";
 import { MqttProtocolError } from "../../error-definitions.js";
 
 export const MQTT_MAX_REMAINING_LENGTH = 268_435_455;
@@ -121,7 +122,7 @@ export function decodeMqttPacket(
 }
 
 export class MqttPacketDecoder {
-  private pending = Buffer.alloc(0);
+  private readonly pending = new PendingBytes();
   private failed = false;
   private finished = false;
   private maxPacketSize: number;
@@ -135,12 +136,12 @@ export class MqttPacketDecoder {
     this.assertWritable();
     if (chunk.byteLength === 0) return [];
 
-    this.append(chunk);
+    const bytes = this.pending.append(chunk);
     const packets: MqttPacket[] = [];
     let offset = 0;
     try {
       while (offset < this.pending.byteLength) {
-        const parsed = parseMqttPacket(this.pending, offset, this.maxPacketSize);
+        const parsed = parseMqttPacket(bytes, offset, this.maxPacketSize);
         if (parsed === undefined) break;
         packets.push(parsed.packet);
         offset += parsed.bytesRead;
@@ -149,18 +150,18 @@ export class MqttPacketDecoder {
       this.fail();
       throw error;
     }
-    this.pending = Buffer.from(this.pending.subarray(offset));
+    this.pending.consume(offset);
     return packets;
   }
 
   pushNext(chunk?: Uint8Array): MqttPacket | undefined {
     this.assertWritable();
-    if (chunk !== undefined) this.append(chunk);
+    if (chunk !== undefined) this.pending.append(chunk);
     if (this.pending.byteLength === 0) return undefined;
     try {
-      const parsed = parseMqttPacket(this.pending, 0, this.maxPacketSize);
+      const parsed = parseMqttPacket(this.pending.bytes, 0, this.maxPacketSize);
       if (parsed === undefined) return undefined;
-      this.pending = Buffer.from(this.pending.subarray(parsed.bytesRead));
+      this.pending.consume(parsed.bytesRead);
       return parsed.packet;
     } catch (error) {
       this.fail();
@@ -187,14 +188,7 @@ export class MqttPacketDecoder {
 
   private fail(): void {
     this.failed = true;
-    this.pending = Buffer.alloc(0);
-  }
-
-  private append(chunk: Uint8Array): void {
-    if (chunk.byteLength === 0) return;
-    this.pending = this.pending.byteLength === 0
-      ? Buffer.from(chunk)
-      : Buffer.concat([this.pending, Buffer.from(chunk)]);
+    this.pending.clear();
   }
 
   private assertWritable(): void {

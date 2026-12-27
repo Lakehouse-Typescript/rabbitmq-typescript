@@ -1,3 +1,4 @@
+import { PendingBytes } from "../pending-bytes.js";
 import { RabbitMqStreamProtocolError } from "../../error-definitions.js";
 export { RabbitMqStreamProtocolError } from "../../error-definitions.js";
 
@@ -54,7 +55,7 @@ export function decodeRabbitMqStreamFrame(
 }
 
 export class RabbitMqStreamFrameDecoder {
-  private pending = Buffer.alloc(0);
+  private readonly pending = new PendingBytes();
   private failed = false;
   private finished = false;
   private maxFrameSize: number;
@@ -75,9 +76,7 @@ export class RabbitMqStreamFrameDecoder {
       throw new RabbitMqStreamProtocolError("RabbitMQ Stream frame decoder has already finished");
     }
     if (chunk.byteLength === 0) return [];
-    const bytes = this.pending.byteLength === 0
-      ? Buffer.from(chunk)
-      : Buffer.concat([this.pending, Buffer.from(chunk)]);
+    const bytes = this.pending.append(chunk);
     const frames: RabbitMqStreamFrame[] = [];
     let offset = 0;
     try {
@@ -89,10 +88,10 @@ export class RabbitMqStreamFrameDecoder {
       }
     } catch (error) {
       this.failed = true;
-      this.pending = Buffer.alloc(0);
+      this.pending.clear();
       throw error;
     }
-    this.pending = Buffer.from(bytes.subarray(offset));
+    this.pending.consume(offset);
     return frames;
   }
 
@@ -102,7 +101,7 @@ export class RabbitMqStreamFrameDecoder {
     }
     if (this.pending.byteLength !== 0) {
       this.failed = true;
-      this.pending = Buffer.alloc(0);
+      this.pending.clear();
       throw new RabbitMqStreamProtocolError("Connection ended with an incomplete RabbitMQ Stream frame");
     }
     this.finished = true;

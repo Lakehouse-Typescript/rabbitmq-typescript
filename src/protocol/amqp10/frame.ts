@@ -1,3 +1,4 @@
+import { PendingBytes } from "../pending-bytes.js";
 import { Amqp10ProtocolError } from "./value.js";
 
 export const AMQP10_FRAME_HEADER_SIZE = 8;
@@ -108,7 +109,7 @@ export function decodeAmqp10Frame(input: Uint8Array, options: Amqp10FrameCodecOp
 }
 
 export class Amqp10FrameDecoder {
-  private pending = Buffer.alloc(0);
+  private readonly pending = new PendingBytes();
   private failed = false;
   private finished = false;
   private maxFrameSize: number;
@@ -127,9 +128,7 @@ export class Amqp10FrameDecoder {
     if (this.failed) throw new Amqp10ProtocolError("AMQP 1.0 frame decoder is in a failed state");
     if (this.finished) throw new Amqp10ProtocolError("AMQP 1.0 frame decoder has already finished");
     if (chunk.byteLength === 0) return [];
-    const bytes = this.pending.byteLength === 0
-      ? Buffer.from(chunk)
-      : Buffer.concat([this.pending, Buffer.from(chunk)]);
+    const bytes = this.pending.append(chunk);
     const frames: Amqp10Frame[] = [];
     let offset = 0;
     try {
@@ -141,10 +140,10 @@ export class Amqp10FrameDecoder {
       }
     } catch (error) {
       this.failed = true;
-      this.pending = Buffer.alloc(0);
+      this.pending.clear();
       throw error;
     }
-    this.pending = Buffer.from(bytes.subarray(offset));
+    this.pending.consume(offset);
     return frames;
   }
 
@@ -152,7 +151,7 @@ export class Amqp10FrameDecoder {
     if (this.failed) throw new Amqp10ProtocolError("AMQP 1.0 frame decoder is in a failed state");
     if (this.pending.byteLength !== 0) {
       this.failed = true;
-      this.pending = Buffer.alloc(0);
+      this.pending.clear();
       throw new Amqp10ProtocolError("Connection ended with an incomplete AMQP 1.0 frame");
     }
     this.finished = true;
