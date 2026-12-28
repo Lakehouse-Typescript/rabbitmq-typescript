@@ -6,7 +6,7 @@
     "type": "git",
     "url": "git+https://github.com/Lakehouse-Typescript/rabbitmq-typescript.git"
   },
-  "homepage": "https://github.com/Lakehouse-Typescript/rabbitmq-typescript",
+  "homepage": "https://github.com/Lakehouse-Typescript/rabbitmq-typescript#readme",
   "bugs": {
     "url": "https://github.com/Lakehouse-Typescript/rabbitmq-typescript/issues"
   },
@@ -32,6 +32,7 @@
     "vendor/raft-logic/LICENSE",
     "vendor/raft-logic/wasm/",
     "README.md",
+    "FEATURES.md",
     "LICENSE"
   ],
   "imports": {
