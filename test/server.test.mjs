@@ -5094,6 +5094,188 @@ test("stops alternate exchange cycles and validates alternate exchange argument 
   });
 });
 
+test("routes all keys at each exchange and uses the alternate only for an unmatched message", async () => {
+  await withServer(async ({ host, port }) => {
+    const connection = await connect(host, port);
+    try {
+      const channel = await connection.createChannel();
+      await channel.assertExchange("fallback", "fanout");
+      await channel.assertExchange("entry", "direct", { alternateExchange: "fallback" });
+      await channel.assertExchange("copies", "topic", { alternateExchange: "fallback" });
+      await channel.bindExchange("copies", "entry", "work");
+      await channel.bindExchange("entry", "copies", "copy.#");
+      await channel.assertQueue("delivered");
+      await channel.assertQueue("unmatched");
+      await channel.bindQueue("delivered", "copies", "copy.*");
+      await channel.bindQueue("unmatched", "fallback", "");
+
+      for (const [routingKey, headers] of [
+        ["work", { CC: ["copy.one", "copy.two", "unused"] }],
+        ["copy.three", { BCC: ["work"] }],
+      ]) {
+        channel.publish("entry", routingKey, Buffer.from(routingKey), { headers });
+        const message = await channel.get("delivered", { noAck: true });
+        assert.ok(message);
+        assert.equal(message.fields.routingKey, routingKey);
+        assert.deepEqual(message.properties.headers?.CC, headers.CC);
+        assert.equal(message.properties.headers?.BCC, undefined);
+        assert.equal(await channel.get("delivered", { noAck: true }), false);
+        assert.equal(await channel.get("unmatched", { noAck: true }), false);
+      }
+
+      for (const key of ["unknown", "work"]) {
+        channel.publish("entry", key, Buffer.from(key), { headers: { CC: ["unused"] } });
+        const message = await channel.get("unmatched", { noAck: true });
+        assert.equal(message.content.toString(), key);
+        assert.equal(await channel.get("unmatched", { noAck: true }), false);
+      }
+    } finally {
+      await connection.close();
+    }
+  });
+});
+
+test("treats an empty topic as zero words and preserves empty segments inside a key", async () => {
+  await withServer(async ({ host, port }) => {
+    const connection = await connect(host, port);
+    try {
+      const channel = await connection.createChannel();
+      const bindings = [["", [""]], ["*", ["a"]], ["#", ["", "a", "a..b"]], ["a.*.b", ["a..b"]]];
+      for (const [pattern] of bindings) {
+        await channel.assertQueue("words-" + pattern);
+        await channel.bindQueue("words-" + pattern, "amq.topic", pattern);
+      }
+      for (const key of ["", "a", "a..b"]) channel.publish("amq.topic", key, Buffer.from(key));
+      for (const [pattern, expected] of bindings) {
+        const queue = "words-" + pattern;
+        for (const key of expected) {
+          const message = await channel.get(queue, { noAck: true });
+          assert.equal(message.fields.routingKey, key, pattern);
+        }
+        assert.equal(await channel.get(queue, { noAck: true }), false);
+      }
+    } finally {
+      await connection.close();
+    }
+  });
+});
+
+test("headers exchanges distinguish presence, any, all and extension header matches", async () => {
+  await withServer(async ({ host, port }) => {
+    const connection = await connect(host, port);
+    try {
+      const channel = await connection.createChannel();
+      const cases = [
+        [{ event: null }, [1, 2]],
+        [{ "x-match": "any" }, []],
+        [{ "x-match": "all" }, [0, 1, 2]],
+        [{ "x-match": "any", "x-location": "east" }, []],
+        [{ "x-location": "west", event: "sale" }, [1]],
+        [{ "x-match": "all-with-x", event: "sale", "x-location": "east" }, [1]],
+        [{ "x-match": "all-with-x", event: "sale", "x-location": "west" }, []],
+        [{ "x-match": "any-with-x", event: "other", "x-location": "east" }, [1]],
+        [{ count: { "!": "int32", value: 4 } }, [1]],
+        [{ count: { "!": "double", value: 4 } }, [2]],
+      ];
+      for (const [index, [args]] of cases.entries()) {
+        const queue = "headers-" + index;
+        await channel.assertQueue(queue);
+        await channel.bindQueue(queue, "amq.headers", "", args);
+      }
+      const inputs = [
+        {},
+        { event: "sale", "x-location": "east", count: 4 },
+        { event: { id: 123 }, count: { "!": "double", value: 4 } },
+      ];
+      for (const [i, headers] of inputs.entries()) {
+        channel.publish("amq.headers", "", Buffer.from([i]), { headers });
+      }
+      for (const [index, [args, expected]] of cases.entries()) {
+        const actual = [];
+        for (;;) {
+          const message = await channel.get("headers-" + index, { noAck: true });
+          if (!message) break;
+          actual.push(message.content[0]);
+        }
+        assert.deepEqual(actual, expected, JSON.stringify(args));
+      }
+    } finally {
+      await connection.close();
+    }
+  });
+});
+
+test("binding identity survives reordered arguments, unbind and restart", async (t) => {
+  const dataDirectory = mkdtempSync(join(tmpdir(), "rabbitmq-binding-order-"));
+  t.after(() => rmSync(dataDirectory, { recursive: true, force: true }));
+  const original = { site: "uk", event: "sale" };
+  const reordered = { event: "sale", site: "uk" };
+  const run = (fn) => withServer(async ({ host, port }) => {
+    const connection = await connect(host, port);
+    try {
+      await fn(await connection.createChannel());
+    } finally {
+      await connection.close();
+    }
+  }, { dataDirectory });
+
+  await run(async (channel) => {
+    await channel.assertExchange("sales", "headers");
+    await channel.assertExchange("regional", "fanout");
+    await channel.assertQueue("direct-sale");
+    await channel.assertQueue("routed-sale");
+    await channel.bindQueue("routed-sale", "regional", "");
+    for (const args of [original, reordered]) {
+      await channel.bindQueue("direct-sale", "sales", "", args);
+      await channel.bindExchange("regional", "sales", "", args);
+    }
+  });
+
+  const checkRemoved = async (channel) => {
+    channel.publish("sales", "", Buffer.from("unbound"), { headers: original });
+    for (const queue of ["direct-sale", "routed-sale"]) {
+      assert.equal(await channel.get(queue, { noAck: true }), false);
+    }
+  };
+  await run(async (channel) => {
+    channel.publish("sales", "", Buffer.from("bound"), { headers: reordered });
+    for (const queue of ["direct-sale", "routed-sale"]) {
+      assert.equal((await channel.get(queue, { noAck: true })).content.toString(), "bound");
+    }
+    await channel.unbindQueue("direct-sale", "sales", "", reordered);
+    await channel.unbindExchange("regional", "sales", "", reordered);
+    await checkRemoved(channel);
+  });
+  await run(checkRemoved);
+});
+
+test("invalid x-match fails before a queue or exchange binding becomes active", async () => {
+  await withServer(async ({ host, port }) => {
+    const connection = await connect(host, port);
+    try {
+      const admin = await connection.createChannel();
+      await admin.assertQueue("invalid-headers");
+      await admin.assertExchange("via-fanout", "fanout");
+      await admin.bindQueue("invalid-headers", "via-fanout", "");
+      for (const [kind, mode] of [["queue", "either"], ["exchange", 1]]) {
+        const channel = await connection.createChannel();
+        channel.on("error", () => undefined);
+        const args = { "x-match": mode };
+        await assert.rejects(
+          kind === "queue"
+            ? channel.bindQueue("invalid-headers", "amq.headers", "", args)
+            : channel.bindExchange("via-fanout", "amq.headers", "", args),
+          (error) => error.code === 406 && /x-match/.test(error.message),
+        );
+      }
+      admin.publish("amq.headers", "", Buffer.from("probe"));
+      assert.equal(await admin.get("invalid-headers", { noAck: true }), false);
+    } finally {
+      await connection.close();
+    }
+  });
+});
+
 test("routes CC and BCC keys while hiding BCC from delivered messages", async () => {
   await withServer(async ({ host, port }) => {
     const connection = await connect(host, port);

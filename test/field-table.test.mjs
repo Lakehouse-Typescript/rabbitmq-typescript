@@ -144,3 +144,41 @@ test("enforces byte and aggregate entry limits", () => {
   assert.throws(() => encodeFieldTable([["x", { type: "void" }]], { maxBytes: 5 }), /byte limit/);
   assert.throws(() => encodeFieldTable([["x", { type: "void" }]], { maxEntries: 0 }), /entry limit/);
 });
+
+test("integer and decimal headers reject values that Buffer writers silently round", () => {
+  for (const type of ["byte", "unsignedByte", "short", "unsignedShort", "signedInt", "unsignedInt"]) {
+    for (const value of [0.5, NaN, Infinity]) {
+      assert.throws(() => encodeFieldTable([["id", { type, value }]]), AmqpProtocolError);
+    }
+  }
+  for (const [scale, value] of [[1.5, 123], [NaN, 123], [2, 123.9], [2, NaN]]) {
+    assert.throws(() => encodeFieldTable([["price", { type: "decimal", scale, value }]]), AmqpProtocolError);
+  }
+  const valid = [["price", { type: "decimal", scale: 4, value: -1230 }]];
+  assert.deepEqual(roundTrip(valid), valid);
+});
+
+test("nested binary headers preserve sliced bytes, container lengths and an exact signed ID", () => {
+  const bytes = Uint8Array.of(42, 255, 0, 128, 42).subarray(1, 4);
+  const entries = [
+    ["id", { type: "long", value: 9007199254740993n }],
+    ["parts", { type: "array", value: [
+      { type: "table", value: [["doc", { type: "binary", value: bytes }]] },
+      { type: "array", value: [] },
+    ] }],
+  ];
+  const expected = Buffer.from(
+    "0000002d0269646c00200000000000010570617274734100000016460000000c03646f637800000003ff00804100000000",
+    "hex",
+  );
+  assert.throws(() => encodeFieldTable(entries, { maxBytes: expected.length - 1 }), /byte limit/);
+  const encoded = encodeFieldTable(entries, { maxBytes: expected.length });
+  bytes.fill(0);
+  assert.deepEqual(encoded, expected);
+  const input = Uint8Array.of(90, 90, ...encoded, 90).subarray(1);
+  const decoded = decodeFieldTable(input, 1, { maxBytes: expected.length });
+  input.fill(0);
+  assert.equal(decoded.bytesRead, expected.length);
+  assert.equal(decoded.entries[0][1].value, 9007199254740993n);
+  assert.deepEqual(encodeFieldTable(decoded.entries), expected);
+});

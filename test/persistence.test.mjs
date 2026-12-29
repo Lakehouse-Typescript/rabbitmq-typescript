@@ -221,6 +221,29 @@ test("restores a checkpoint whose messages are spread over several records", asy
   }
 });
 
+test("journal replay removes bindings using the original field order", async () => {
+  const broker = new BrokerState();
+  let state = createEmptySnapshot();
+  await broker.attachJournal({
+    append: async (event) => { state = applyJournalEvent(state, event); },
+    sync: async () => undefined,
+    needsCheckpoint: () => false,
+    checkpoint: async () => undefined,
+  });
+  const common = { durable: true, autoDelete: false, arguments: [] };
+  await broker.declareQueue("q", { ...common, exclusive: false }, "owner", false);
+  await broker.declareExchange("e", { ...common, type: "fanout", internal: false }, false);
+  const args = [["site", { type: "longstr", value: "uk" }], ["event", { type: "void" }]];
+  await broker.bindQueue("q", "amq.headers", "", args, "owner");
+  await broker.bindExchange("e", "amq.headers", "", args);
+  assert.equal(state.bindings.length, 1);
+  assert.equal(state.exchangeBindings.length, 1);
+  await broker.unbindQueue("q", "amq.headers", "", [...args].reverse(), "owner");
+  await broker.unbindExchange("e", "amq.headers", "", [...args].reverse());
+  assert.deepEqual(state.bindings, []);
+  assert.deepEqual(state.exchangeBindings, []);
+});
+
 test("reports a message as stored only after the disk sync", async () => {
   const broker = new BrokerState();
   let finishSync;

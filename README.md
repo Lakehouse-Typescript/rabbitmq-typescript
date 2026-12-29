@@ -1,16 +1,18 @@
-# RabbitMQ TypeScript — AMQP 0-9-1 message broker for Node.js
+# RabbitMQ TypeScript
 
-Run a RabbitMQ-compatible broker in a Node.js process. Publish and consume messages with AMQP clients, manage queues over HTTP, or embed the broker in a TypeScript test suite.
+Run a RabbitMQ-compatible broker inside Node.js. Your AMQP 0-9-1 clients can publish and consume messages as usual, and you can manage queues over HTTP or start a separate broker for each test.
 
 Node.js 22.15+ · [`rabbitmq-typescript` on npm](https://www.npmjs.com/package/rabbitmq-typescript) · [Quick start](#quick-start) · [Features](https://github.com/Lakehouse-Typescript/rabbitmq-typescript/blob/main/FEATURES.md) · [Protocol and development notes](docs/usage.md) · [Ecosystem](https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs) · [Apache 2.0](LICENSE)
 
 ## Quick start
 
-Install the package and save the server as `server.mjs`.
+Install the broker in a new directory.
 
 ```sh
 npm install rabbitmq-typescript
 ```
+
+Save this as `server.mjs`. It listens on `127.0.0.1` and stores data in `./rabbitmq-data`.
 
 ```js
 import { createRabbitMqServer } from "rabbitmq-typescript";
@@ -34,11 +36,13 @@ process.once("SIGINT", shutdown);
 process.once("SIGTERM", shutdown);
 ```
 
-Run `node server.mjs`. Once you see `AMQP listening on 127.0.0.1:5672`, run the [publisher and consumer](docs/publish-consume.md) in a second terminal. The client prints `Hello from RabbitMQ`. Press Ctrl+C to close the broker. Restart in the same directory to reuse `rabbitmq-data`.
+1. Run `node server.mjs` and wait for `AMQP listening on 127.0.0.1:5672`.
+2. In a second terminal, run the [publisher and consumer](docs/publish-consume.md) from the same directory. The client prints `Hello from RabbitMQ`.
+3. Press Ctrl+C in the first terminal to close the broker. Restart it in the same directory to reuse the stored data.
 
 ## Embed the broker
 
-For parallel tests, give each server a temporary data directory and set `port: 0`. Connect to the port returned by `listen()` and await `server.close()` before removing the directory. The [broker API](docs/broker.md) also supports `await using`.
+Give each test a temporary data directory. Set `port: 0` so the operating system picks a free port, then connect to the port returned by `listen()`. Await `server.close()` before removing the directory. The [broker API](docs/broker.md) also supports `await using`.
 
 ## Guides
 

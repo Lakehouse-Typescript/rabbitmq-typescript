@@ -24,6 +24,28 @@ After negotiation, fatal frame errors receive a `connection.close` frame with re
 501 (`FRAME_ERROR`). The server allows three seconds for that frame to leave the socket
 before closing the connection.
 
+### Exact identifiers and binary headers
+
+Use a signed 64-bit `long` for a database ID and `binary` for bytes such as a
+BSON document. The codec copies the visible part of a typed array into the
+encoded table. Decoded binary values own their bytes, so the caller can reuse
+the input buffer.
+
+```js
+import { decodeFieldTable, encodeFieldTable } from "rabbitmq-typescript/protocol/amqp091";
+
+const wire = encodeFieldTable([
+  ["id", { type: "long", value: 9007199254740993n }],
+  ["doc", { type: "binary", value: Uint8Array.of(5, 0, 0, 0, 0) }],
+  ["price", { type: "decimal", scale: 2, value: 1250 }],
+]);
+const { entries } = decodeFieldTable(wire);
+console.log(entries[0][1].value); // 9007199254740993n
+```
+
+Use whole numbers for integer fields, decimal coefficients and decimal scales.
+The price in this example represents 12.50.
+
 ## AMQP 1.0 wire primitives and broker links
 
 The `rabbitmq-typescript/protocol/amqp10` package subpath exports AMQP 1.0 protocol

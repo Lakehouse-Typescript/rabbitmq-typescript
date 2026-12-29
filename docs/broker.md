@@ -3,6 +3,7 @@
 On this page
 
 - [Topic permissions](#topic-permissions)
+- [Routing keys and headers](#routing-keys-and-headers)
 - [Message storage and virtual hosts](#message-storage-and-virtual-hosts)
 - [Resource alarms](#resource-alarms)
 - [Stream queues](streams.md)
@@ -219,6 +220,21 @@ Set the exchange argument `hash-header` to hash a message field-table value. Set
 property. These options select one hash source for the exchange. When no destinations are
 bound, the configured alternate exchange handles the message. Durable bindings rebuild
 the ring when the broker starts.
+
+## Routing keys and headers
+
+Each exchange considers the publication key together with all `CC` and `BCC`
+keys. For example, an exchange bound on `sale` can forward a message to a second
+exchange that matches `CC: ["audit"]`. Each queue receives one copy. The
+alternate exchange receives the message when all keys miss the local bindings.
+For topic exchanges, an empty key has zero words, so `#` matches it and `*`
+requires a word.
+
+Use `{ "x-match": "all", site: "uk", event: null }` as the binding arguments
+on a headers exchange to select messages with `site` equal to `uk` and an
+`event` header of any value. Choose `any` to match one or more conditions.
+The `all-with-x` and `any-with-x` modes include fields whose names begin with
+`x-`. You can supply the same binding arguments in any order when unbinding.
 
 ## Topic permissions
 

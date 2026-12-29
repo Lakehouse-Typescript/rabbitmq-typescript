@@ -54,15 +54,9 @@ export function encodeFieldTable(
   options: FieldTableCodecOptions = {},
 ): Buffer {
   const context: EncodeContext = { limits: getLimits(options), entries: 0 };
-  const body = encodeEntries(table, context, 0);
-  if (body.byteLength > 0xffff_ffff) {
-    throw new AmqpProtocolError("AMQP field table exceeds the 32-bit wire length");
-  }
-  ensureTotalBytes(body.byteLength + 4, context.limits);
-  const result = Buffer.allocUnsafe(body.byteLength + 4);
-  result.writeUInt32BE(body.byteLength, 0);
-  body.copy(result, 4);
-  return result;
+  const writer = new BufferWriter(context.limits.maxBytes);
+  encodeEntries(writer, table, context, 0);
+  return writer.toBuffer();
 }
 
 export function decodeFieldTable(
@@ -71,7 +65,7 @@ export function decodeFieldTable(
   options: FieldTableCodecOptions = {},
 ): DecodedFieldTable {
   const limits = getLimits(options);
-  const buffer = Buffer.isBuffer(input) ? input : Buffer.from(input);
+  const buffer = Buffer.isBuffer(input) ? input : Buffer.from(input.buffer, input.byteOffset, input.byteLength);
   if (!Number.isSafeInteger(offset) || offset < 0 || offset > buffer.byteLength - 4) {
     throw new AmqpProtocolError("AMQP field table length is truncated");
   }
@@ -90,12 +84,13 @@ export function decodeFieldTable(
 }
 
 function encodeEntries(
+  writer: BufferWriter,
   entries: AmqpFieldTable,
   context: EncodeContext,
   depth: number,
-): Buffer {
+): void {
   ensureDepth(depth, context.limits);
-  const writer = new BufferWriter(context.limits.maxBytes);
+  const finish = writer.beginContainer();
   for (const [name, value] of entries) {
     countEntry(context);
     const nameBytes = Buffer.from(name, "utf8");
@@ -106,7 +101,7 @@ function encodeEntries(
     writer.write(nameBytes);
     encodeValue(writer, value, context, depth);
   }
-  return writer.toBuffer();
+  finish();
 }
 
 function encodeValue(
@@ -173,22 +168,18 @@ function encodeValue(
       return;
     case "table": {
       writer.writeUInt8(0x46);
-      const nested = encodeEntries(value.value, context, depth + 1);
-      writer.writeUInt32BE(nested.byteLength);
-      writer.write(nested);
+      encodeEntries(writer, value.value, context, depth + 1);
       return;
     }
     case "array": {
       writer.writeUInt8(0x41);
       ensureDepth(depth + 1, context.limits);
-      const nestedWriter = new BufferWriter(context.limits.maxBytes);
+      const finish = writer.beginContainer();
       for (const item of value.value) {
         countEntry(context);
-        encodeValue(nestedWriter, item, context, depth + 1);
+        encodeValue(writer, item, context, depth + 1);
       }
-      const nested = nestedWriter.toBuffer();
-      writer.writeUInt32BE(nested.byteLength);
-      writer.write(nested);
+      finish();
       return;
     }
     case "void":
@@ -405,12 +396,6 @@ function ensureDepth(depth: number, limits: CodecLimits): void {
   }
 }
 
-function ensureTotalBytes(totalBytes: number, limits: CodecLimits): void {
-  if (totalBytes > limits.maxBytes) {
-    throw new AmqpProtocolError("AMQP field table exceeds the configured byte limit");
-  }
-}
-
 function countEntry(context: EncodeContext | DecodeContext): void {
   context.entries += 1;
   if (context.entries > context.limits.maxEntries) {
@@ -423,7 +408,7 @@ function writeStringValue(
   tag: number,
   value: Uint8Array | string,
 ): void {
-  const bytes = typeof value === "string" ? Buffer.from(value, "utf8") : Buffer.from(value);
+  const bytes = typeof value === "string" ? Buffer.from(value, "utf8") : value;
   if (bytes.byteLength > 0xffff_ffff) {
     throw new AmqpProtocolError("AMQP long string exceeds the 32-bit wire length");
   }
@@ -437,39 +422,54 @@ function assertNever(value: never): never {
 }
 
 class BufferWriter {
-  private readonly chunks: Buffer[] = [];
+  private readonly chunks: Uint8Array[] = [];
   private length = 0;
 
   constructor(private readonly maxBytes: number) {}
 
-  write(bytes: Buffer): void {
+  // Keep a single chunk list for the entire table, including nested arrays.
+  // Patch the length prefix in place and copy the payload only at toBuffer().
+  beginContainer(): () => void {
+    const prefix = Buffer.allocUnsafe(4);
+    this.write(prefix);
+    const start = this.length;
+    return () => {
+      const length = this.length - start;
+      if (length > 0xffff_ffff) {
+        throw new AmqpProtocolError("AMQP field table exceeds the 32-bit wire length");
+      }
+      prefix.writeUInt32BE(length);
+    };
+  }
+
+  write(bytes: Uint8Array): void {
     this.ensureCapacity(bytes.byteLength);
     this.chunks.push(bytes);
     this.length += bytes.byteLength;
   }
 
   writeUInt8(value: number): void {
-    this.writeNumber(1, (buffer) => buffer.writeUInt8(value));
+    this.writeInteger(value, 1, (buffer) => buffer.writeUInt8(value));
   }
 
   writeInt8(value: number): void {
-    this.writeNumber(1, (buffer) => buffer.writeInt8(value));
+    this.writeInteger(value, 1, (buffer) => buffer.writeInt8(value));
   }
 
   writeUInt16BE(value: number): void {
-    this.writeNumber(2, (buffer) => buffer.writeUInt16BE(value));
+    this.writeInteger(value, 2, (buffer) => buffer.writeUInt16BE(value));
   }
 
   writeInt16BE(value: number): void {
-    this.writeNumber(2, (buffer) => buffer.writeInt16BE(value));
+    this.writeInteger(value, 2, (buffer) => buffer.writeInt16BE(value));
   }
 
   writeUInt32BE(value: number): void {
-    this.writeNumber(4, (buffer) => buffer.writeUInt32BE(value));
+    this.writeInteger(value, 4, (buffer) => buffer.writeUInt32BE(value));
   }
 
   writeInt32BE(value: number): void {
-    this.writeNumber(4, (buffer) => buffer.writeInt32BE(value));
+    this.writeInteger(value, 4, (buffer) => buffer.writeInt32BE(value));
   }
 
   writeInt64BE(value: bigint): void {
@@ -490,6 +490,14 @@ class BufferWriter {
 
   toBuffer(): Buffer {
     return Buffer.concat(this.chunks, this.length);
+  }
+
+  private writeInteger(value: number, size: number, write: (buffer: Buffer) => void): void {
+    // Node's Buffer writers silently truncate fractions and coerce NaN to zero.
+    if (!Number.isInteger(value)) {
+      throw new AmqpProtocolError("AMQP integer field requires an integer");
+    }
+    this.writeNumber(size, write);
   }
 
   private writeNumber(size: number, write: (buffer: Buffer) => void): void {

@@ -1921,6 +1921,7 @@ export class BrokerState {
     }
     try {
       const argumentsTable = decodeStoredFieldTable(stored.arguments);
+      if (!remove) validateHeaderBinding(exchange, argumentsTable);
       const consistentHashWeight = exchange.options.type === "x-consistent-hash"
         ? parseConsistentHashWeight(stored.routingKey)
         : undefined;
@@ -1973,6 +1974,7 @@ export class BrokerState {
     }
     try {
       const argumentsTable = decodeStoredFieldTable(stored.arguments);
+      if (!remove) validateHeaderBinding(source, argumentsTable);
       const consistentHashWeight = source.options.type === "x-consistent-hash"
         ? parseConsistentHashWeight(stored.routingKey)
         : undefined;
@@ -3432,7 +3434,7 @@ export class BrokerState {
       redelivered: false,
       deliveryAttempted: false,
     };
-    return this.resolveQueues(exchangeName, message, new Set(), [routingKey])
+    return this.resolveQueues(exchangeName, message, [routingKey])
       .filter((queueName) => this.queues.get(queueName)?.queueType === "stream");
   }
 
@@ -3506,6 +3508,7 @@ export class BrokerState {
     await this.transact(() => {
       const queue = this.getQueue(queueName, connectionId);
       const exchange = this.getExchange(exchangeName);
+      validateHeaderBinding(exchange, argumentsTable);
       const consistentHashWeight = exchange.options.type === "x-consistent-hash"
         ? parseConsistentHashWeight(routingKey)
         : undefined;
@@ -3575,6 +3578,7 @@ export class BrokerState {
     await this.transact(() => {
       const destination = this.getExchange(destinationName);
       const source = this.getExchange(sourceName);
+      validateHeaderBinding(source, argumentsTable);
       const consistentHashWeight = source.options.type === "x-consistent-hash"
         ? parseConsistentHashWeight(routingKey)
         : undefined;
@@ -3661,7 +3665,8 @@ export class BrokerState {
         destination: destinationName,
         source: sourceName,
         routingKey,
-        arguments: encodeStoredFieldTable(argumentsTable),
+        // Journal replay identifies the binding by its original wire bytes.
+        arguments: encodeStoredFieldTable(binding.arguments),
       };
       const event = source.options.durable
         && destination.options.durable
@@ -3742,7 +3747,8 @@ export class BrokerState {
         queueName: queue.name,
         exchangeName,
         routingKey,
-        arguments: encodeStoredFieldTable(argumentsTable),
+        // The client can supply the same fields in a different order.
+        arguments: encodeStoredFieldTable(binding.arguments),
       };
       const event = queue.options.durable
         && !queue.options.exclusive
@@ -4284,7 +4290,7 @@ export class BrokerState {
         }
       }
       const perMessageTtl = this.validatePublish(exchangeName, message);
-      const destinations = new Set(this.resolveQueues(exchangeName, message, new Set()));
+      const destinations = new Set(this.resolveQueues(exchangeName, message));
       for (const route of directReplyToRoutes) {
         destinations.add(route);
       }
@@ -4569,7 +4575,6 @@ export class BrokerState {
       for (const targetName of this.resolveQueues(
         deadLetterExchange,
         deadLetterMessage,
-        new Set(),
         routingKeys,
       )) {
         const target = this.queues.get(targetName);
@@ -5339,7 +5344,6 @@ export class BrokerState {
         for (const queueName of this.resolveQueues(
           deadLetterExchange,
           message,
-          new Set(),
           deadLetterRoutingKeys,
         )) {
           const target = this.queues.get(queueName);
@@ -6745,138 +6749,49 @@ export class BrokerState {
   private resolveQueues(
     exchangeName: string,
     message: BrokerMessage,
-    visited: Set<string>,
     routingKeys: readonly string[] = messageRoutingKeys(message, true),
   ): string[] {
-    const result = new Set<string>();
-    for (const key of routingKeys) {
-      for (const queueName of this.resolveQueuesForKey(
-        exchangeName,
-        key,
-        message,
-        new Set(visited),
-        routingKeys,
-      )) {
-        result.add(queueName);
+    // Each exchange sees the whole publication, including CC and BCC. Adding
+    // destinations to the set during iteration also visits cycles just once.
+    const exchanges = new Set([exchangeName]);
+    const queues = new Set<string>();
+    for (const name of exchanges) {
+      if (name === "") {
+        for (const key of routingKeys) {
+          if (this.queues.has(key)) queues.add(key);
+        }
+        continue;
       }
-    }
-    return [...result];
-  }
-
-  private resolveQueuesForKey(
-    exchangeName: string,
-    routingKey: string,
-    message: BrokerMessage,
-    visited: Set<string>,
-    allRoutingKeys: readonly string[] = [routingKey],
-  ): string[] {
-    if (exchangeName === "") {
-      return this.queues.has(routingKey) ? [routingKey] : [];
-    }
-    if (visited.has(exchangeName)) {
-      return [];
-    }
-    const exchange = this.getExchange(exchangeName);
-    visited.add(exchangeName);
-    const result = new Set<string>();
-    try {
-      if (exchange.options.type === "x-modulus-hash") {
-        const destinations: ModulusHashDestination[] = [
-          ...exchange.exchangeBindings.map((binding) => ({ kind: "exchange" as const, name: binding.destination })),
-          ...exchange.queueBindings.map((binding) => ({ kind: "queue" as const, name: binding.queueName })),
-        ].sort(compareModulusHashDestinations);
-        if (destinations.length === 0) {
-          const alternateExchange = readAlternateExchange(exchange.options.arguments);
-          return alternateExchange !== undefined && this.exchanges.has(alternateExchange)
-            ? this.resolveQueues(alternateExchange, message, new Set(visited), allRoutingKeys)
-            : [];
+      const exchange = this.getExchange(name);
+      let matched = false;
+      if (exchange.options.type === "x-modulus-hash" || exchange.options.type === "x-consistent-hash") {
+        const destination = hashDestination(exchange, message, routingKeys);
+        if (destination !== undefined) {
+          matched = true;
+          if (destination.kind === "queue") queues.add(destination.name);
+          else exchanges.add(destination.name);
         }
-        const destination = destinations[modulusHashForRoutingKeys(allRoutingKeys) % destinations.length];
-        if (destination === undefined) {
-          return [];
+      } else {
+        for (const binding of exchange.queueBindings) {
+          if (matchesBinding(exchange, binding, message, routingKeys)) {
+            matched = true;
+            queues.add(binding.queueName);
+          }
         }
-        if (destination.kind === "queue") {
-          return [destination.name];
-        }
-        return this.resolveQueues(destination.name, message, new Set(visited), allRoutingKeys);
-      }
-      if (exchange.options.type === "x-consistent-hash") {
-        const ring = exchange.consistentHashRing;
-        if (ring.length === 0) {
-          const alternateExchange = readAlternateExchange(exchange.options.arguments);
-          return alternateExchange !== undefined && this.exchanges.has(alternateExchange)
-            ? this.resolveQueues(alternateExchange, message, new Set(visited), allRoutingKeys)
-            : [];
-        }
-        const source = exchange.consistentHashSource ?? { kind: "routing-key" as const };
-        const hash = erlangPhash2(consistentHashInput(source, message, allRoutingKeys));
-        const destination = ring[jumpConsistentHash(hash, ring.length)];
-        if (destination === undefined) {
-          return [];
-        }
-        if (destination.kind === "queue") {
-          return [destination.name];
-        }
-        return this.resolveQueues(destination.name, message, new Set(visited), allRoutingKeys);
-      }
-      let hasMatchingBinding = false;
-      for (const binding of exchange.queueBindings) {
-        if (this.matches(exchange, binding.routingKey, routingKey, message, binding.arguments)) {
-          hasMatchingBinding = true;
-          result.add(binding.queueName);
-        }
-      }
-      for (const binding of exchange.exchangeBindings) {
-        if (this.matches(exchange, binding.routingKey, routingKey, message, binding.arguments)) {
-          hasMatchingBinding = true;
-          for (const queueName of this.resolveQueuesForKey(
-            binding.destination,
-            routingKey,
-            message,
-            visited,
-            allRoutingKeys,
-          )) {
-            result.add(queueName);
+        for (const binding of exchange.exchangeBindings) {
+          if (matchesBinding(exchange, binding, message, routingKeys)) {
+            matched = true;
+            exchanges.add(binding.destination);
           }
         }
       }
-      if (!hasMatchingBinding) {
-        const alternateExchange = readAlternateExchange(exchange.options.arguments);
-        if (alternateExchange !== undefined && this.exchanges.has(alternateExchange)) {
-          for (const queueName of this.resolveQueuesForKey(
-            alternateExchange,
-            routingKey,
-            message,
-            visited,
-            allRoutingKeys,
-          )) {
-            result.add(queueName);
-          }
-        }
+      // A matching binding counts even if another path already reached it.
+      if (!matched) {
+        const alternate = readAlternateExchange(exchange.options.arguments);
+        if (alternate !== undefined && this.exchanges.has(alternate)) exchanges.add(alternate);
       }
-      return [...result];
-    } finally {
-      visited.delete(exchangeName);
     }
-  }
-
-  private matches(
-    exchange: ExchangeRecord,
-    bindingKey: string,
-    routingKey: string,
-    message: BrokerMessage,
-    bindingArguments: AmqpFieldTable,
-  ): boolean {
-    switch (exchange.options.type) {
-      case "fanout":
-        return true;
-      case "topic":
-        return matchesTopic(bindingKey, routingKey);
-      case "headers":
-        return matchesHeaders(bindingArguments, message.properties.headers ?? []);
-      default:
-        return bindingKey === routingKey;
-    }
+    return [...queues];
   }
 
   private async dispatch(queue: QueueRecord): Promise<void> {
@@ -8720,7 +8635,11 @@ function expiredQueueMessages(queue: QueueRecord, now = BigInt(Date.now())): Bro
 }
 
 function sameTable(left: AmqpFieldTable, right: AmqpFieldTable): boolean {
-  return JSON.stringify(normalizeTable(left)) === JSON.stringify(normalizeTable(right));
+  if (left.length !== right.length) return false;
+  if (left.length === 0 || left === right) return true;
+  const byName = ([a]: AmqpFieldEntry, [b]: AmqpFieldEntry) => a < b ? -1 : a > b ? 1 : 0;
+  return JSON.stringify(normalizeTable([...left].sort(byName)))
+    === JSON.stringify(normalizeTable([...right].sort(byName)));
 }
 
 function cloneFieldTable(table: AmqpFieldTable): AmqpFieldTable {
@@ -9198,9 +9117,47 @@ function streamPublisherSequenceKey(reference: string, stream: string): string {
   return JSON.stringify([reference, stream]);
 }
 
+function hashDestination(
+  exchange: ExchangeRecord,
+  message: BrokerMessage,
+  routingKeys: readonly string[],
+): ModulusHashDestination | undefined {
+  if (exchange.options.type === "x-modulus-hash") {
+    const destinations: ModulusHashDestination[] = [
+      ...exchange.exchangeBindings.map((binding) => ({ kind: "exchange" as const, name: binding.destination })),
+      ...exchange.queueBindings.map((binding) => ({ kind: "queue" as const, name: binding.queueName })),
+    ].sort(compareModulusHashDestinations);
+    if (destinations.length === 0) return undefined;
+    return destinations[modulusHashForRoutingKeys(routingKeys) % destinations.length];
+  }
+  const ring = exchange.consistentHashRing;
+  if (ring.length === 0) return undefined;
+  const source = exchange.consistentHashSource ?? { kind: "routing-key" as const };
+  const hash = erlangPhash2(consistentHashInput(source, message, routingKeys));
+  return ring[jumpConsistentHash(hash, ring.length)];
+}
+
+function matchesBinding(
+  exchange: ExchangeRecord,
+  binding: ExchangeBinding | QueueBinding,
+  message: BrokerMessage,
+  routingKeys: readonly string[],
+): boolean {
+  switch (exchange.options.type) {
+    case "fanout":
+      return true;
+    case "topic":
+      return routingKeys.some((key) => matchesTopic(binding.routingKey, key));
+    case "headers":
+      return matchesHeaders(binding.arguments, message.properties.headers ?? []);
+    default:
+      return routingKeys.includes(binding.routingKey);
+  }
+}
+
 function matchesTopic(pattern: string, key: string): boolean {
-  const patternParts = pattern.split(".");
-  const keyParts = key.split(".");
+  const patternParts = pattern === "" ? [] : pattern.split(".");
+  const keyParts = key === "" ? [] : key.split(".");
   const memo = new Map<string, boolean>();
   const match = (patternIndex: number, keyIndex: number): boolean => {
     const memoKey = String(patternIndex) + ":" + String(keyIndex);
@@ -9225,18 +9182,41 @@ function matchesTopic(pattern: string, key: string): boolean {
   return match(0, 0);
 }
 
-function matchesHeaders(binding: AmqpFieldTable, messageHeaders: AmqpFieldTable): boolean {
-  const matchMode = findTableString(binding, "x-match") ?? "all";
-  const required = binding.filter(([name]) => name !== "x-match");
-  if (required.length === 0) {
-    return true;
+function validateHeaderBinding(exchange: ExchangeRecord, binding: AmqpFieldTable): void {
+  if (exchange.options.type !== "headers" || findTableValue(binding, "x-match") === undefined) return;
+  const mode = findTableString(binding, "x-match");
+  if (mode !== "all" && mode !== "any" && mode !== "all-with-x" && mode !== "any-with-x") {
+    throw new BrokerOperationError("x-match must be all, any, all-with-x, or any-with-x", 406);
   }
-  const matching = required.filter(([name, expected]) => {
-    const actual = messageHeaders.find(([headerName]) => headerName === name)?.[1];
-    return actual !== undefined
-      && JSON.stringify(normalizeValue(actual)) === JSON.stringify(normalizeValue(expected));
-  }).length;
-  return matchMode === "any" ? matching > 0 : matching === required.length;
+}
+
+// Compare the scalar header values across wire widths while keeping integral
+// and floating-point values distinct. Nested values retain their AMQP types.
+function headerValue(field: AmqpFieldValue): bigint | number | boolean | string {
+  switch (field.type) {
+    case "byte": case "unsignedByte": case "short": case "unsignedShort":
+    case "signedInt": case "unsignedInt": case "long": case "timestamp":
+      return BigInt(field.value);
+    case "float": case "double": case "bool":
+      return field.value;
+    case "longstr": case "binary":
+      return Buffer.from(field.value).toString("hex");
+    default:
+      return JSON.stringify(normalizeValue(field));
+  }
+}
+
+function matchesHeaders(binding: AmqpFieldTable, messageHeaders: AmqpFieldTable): boolean {
+  const mode = findTableString(binding, "x-match") ?? "all";
+  const any = mode === "any" || mode === "any-with-x";
+  const includeX = mode === "all-with-x" || mode === "any-with-x";
+  for (const [name, expected] of binding) {
+    if (name === "x-match" || (!includeX && name.startsWith("x-"))) continue;
+    const value = findTableValue(messageHeaders, name);
+    const matched = value !== undefined && (expected.type === "void" || headerValue(value) === headerValue(expected));
+    if (matched === any) return any;
+  }
+  return !any;
 }
 
 /** Replaces the elements of an array. Unlike `splice` with a spread it has no length limit. */
