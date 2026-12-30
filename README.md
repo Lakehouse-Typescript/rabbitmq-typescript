@@ -2,7 +2,7 @@
 
 Run a RabbitMQ-compatible broker inside Node.js. Your AMQP 0-9-1 clients can publish and consume messages as usual, and you can manage queues over HTTP or start a separate broker for each test.
 
-Node.js 22.15+ · [`rabbitmq-typescript` on npm](https://www.npmjs.com/package/rabbitmq-typescript) · [Quick start](#quick-start) · [Features](https://github.com/Lakehouse-Typescript/rabbitmq-typescript/blob/main/FEATURES.md) · [Protocol and development notes](docs/usage.md) · [Ecosystem](https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs) · [Apache 2.0](LICENSE)
+Node.js 22.15+ · [`rabbitmq-typescript` on npm](https://www.npmjs.com/package/rabbitmq-typescript) · [Quick start](#quick-start) · [Next step](#compare-delivery-after-a-restart) · [Features](https://github.com/Lakehouse-Typescript/rabbitmq-typescript/blob/main/FEATURES.md) · [Protocol and development notes](docs/usage.md) · [Ecosystem](https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs) · [Apache 2.0](LICENSE)
 
 ## Quick start
 
@@ -43,6 +43,10 @@ process.once("SIGTERM", shutdown);
 ## Embed the broker
 
 Give each test a temporary data directory. Set `port: 0` so the operating system picks a free port, then connect to the port returned by `listen()`. Await `server.close()` before removing the directory. The [broker API](docs/broker.md) also supports `await using`.
+
+## Compare delivery after a restart
+
+Keep the same broker directory between runs and check when the consumer acknowledges each message. The [NATS example](https://github.com/Lakehouse-Typescript/nats-typescript) follows a durable consumer through a restart using stream sequence numbers.
 
 ## Guides
 
