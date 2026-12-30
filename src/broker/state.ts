@@ -4541,7 +4541,7 @@ export class BrokerState {
         return;
       }
       projection.originalMessageIds = new Set(projection.queue.messages.map((message) => message.id));
-      projection.messages.push(...projection.queue.messages);
+      replaceContents(projection.messages, projection.queue.messages);
       for (const message of projection.additions) {
         if (projection.queue.queueType === "quorum") {
           insertQuorumMessage(projection.messages, projection.queue.maxPriority, message, false);
@@ -4647,18 +4647,14 @@ export class BrokerState {
         }
         continue;
       }
-      if (exceedsIfInserted) {
+      // FIFO queues evict a prefix. Keep only its IDs while planning so a full
+      // queue can accept the next publication without copying the backlog.
+      if (exceedsIfInserted && (queue.queueType !== "classic" || queue.maxPriority !== undefined)) {
         materializeProjection(projection);
       }
       if (!projection.materialized) {
         projection.additions.push(publicationMessage);
-        projection.readyCount += 1;
-        projection.readyBytes += BigInt(publicationMessage.body.byteLength);
-        projection.lengthCount += 1;
-        projection.lengthBytes += BigInt(publicationMessage.body.byteLength);
-        continue;
-      }
-      if (queue.queueType === "quorum") {
+      } else if (queue.queueType === "quorum") {
         insertQuorumMessage(projection.messages, queue.maxPriority, publicationMessage, false);
       } else {
         insertMessageInList(projection.messages, queue.maxPriority, publicationMessage);
@@ -4668,27 +4664,31 @@ export class BrokerState {
       projection.lengthCount += 1;
       projection.lengthBytes += BigInt(publicationMessage.body.byteLength);
       while (exceedsAfterInsert()) {
-        const head = projection.messages[0];
-        const delayedIds = new Set(queue.delayedMessages.map((message) => message.id));
-        const delayedHead = delayedIds.size === 0 ? undefined : [...queue.persistentMessages].find((message) => (
-          delayedIds.has(message.id) && !projection.removedIds.has(message.id)
-        ));
-        const dropDelayed = delayedHead !== undefined
-          && (head === undefined || !projection.originalMessageIds.has(head.id));
-        const dropped = dropDelayed ? delayedHead : projection.messages.shift();
-        if (dropped === undefined) break;
-        if (dropDelayed) {
-          projection.removedIds.add(dropped.id);
-          projection.lengthCount -= 1;
-          projection.lengthBytes -= BigInt(dropped.body.byteLength);
+        let dropped: BrokerMessage | undefined;
+        let dropDelayed = false;
+        if (!projection.materialized) {
+          const original = queue.messages[projection.removedIds.size];
+          dropped = original ?? projection.additions.shift();
+          if (original !== undefined) projection.removedIds.add(original.id);
         } else {
-          projection.readyCount -= 1;
-          projection.readyBytes -= BigInt(dropped.body.byteLength);
-          projection.lengthCount -= 1;
-          projection.lengthBytes -= BigInt(dropped.body.byteLength);
-          if (projection.originalMessageIds.has(dropped.id)) {
+          const head = projection.messages[0];
+          const delayedIds = new Set(queue.delayedMessages.map((message) => message.id));
+          const delayedHead = delayedIds.size === 0 ? undefined : [...queue.persistentMessages].find((message) => (
+            delayedIds.has(message.id) && !projection.removedIds.has(message.id)
+          ));
+          dropDelayed = delayedHead !== undefined
+            && (head === undefined || !projection.originalMessageIds.has(head.id));
+          dropped = dropDelayed ? delayedHead : projection.messages.shift();
+          if (dropped !== undefined && (dropDelayed || projection.originalMessageIds.has(dropped.id))) {
             projection.removedIds.add(dropped.id);
           }
+        }
+        if (dropped === undefined) break;
+        projection.lengthCount -= 1;
+        projection.lengthBytes -= BigInt(dropped.body.byteLength);
+        if (!dropDelayed) {
+          projection.readyCount -= 1;
+          projection.readyBytes -= BigInt(dropped.body.byteLength);
         }
         addDeadLetterCandidates(queue, dropped);
       }
@@ -4750,7 +4750,7 @@ export class BrokerState {
         }
         return { queueName, messages: [] };
       }
-      const removedPersistentIds = projection.materialized
+      const removedPersistentIds = projection.removedIds.size > 0
         ? [...projection.removedIds].filter((id) => queue.persistentMessages.has(id))
         : [];
       if (removedPersistentIds.length > 0) {
@@ -4854,6 +4854,7 @@ export class BrokerState {
         continue;
       }
       if (!projection.materialized) {
+        if (projection.removedIds.size > 0) removeReadyPrefix(queue, projection.removedIds);
         for (const message of projection.additions) {
           insertQueueMessage(queue, message);
           if (
@@ -8594,6 +8595,25 @@ function insertMessageInList(
     }
   }
   messages.splice(lower, 0, message);
+}
+
+function removeReadyPrefix(queue: QueueRecord, ids: ReadonlySet<string>): void {
+  // A consumer can claim or return a message while the journal append is in
+  // flight. Match by ID and remove each contiguous run in a single splice.
+  let remaining = ids.size;
+  for (let i = 0; i < queue.messages.length && remaining > 0;) {
+    if (!ids.has(queue.messages[i]!.id)) {
+      i += 1;
+      continue;
+    }
+    let end = i + 1;
+    while (end < queue.messages.length && ids.has(queue.messages[end]!.id)) end += 1;
+    for (const message of queue.messages.splice(i, end - i)) {
+      queue.readyBytes -= BigInt(message.body.byteLength);
+      remaining -= 1;
+    }
+  }
+  queue.persistentMessages.deleteAll(ids);
 }
 
 function takeQueueHead(queue: QueueRecord): BrokerMessage | undefined {

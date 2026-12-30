@@ -266,6 +266,13 @@ be stored in a local write-ahead journal. Messages that were delivered without a
 acknowledgement are recovered for redelivery. The `maxMessageSize` option sets the largest
 accepted message payload. It defaults to 16 MiB, accepts configured values up to 512 MiB,
 and closes the channel with `PRECONDITION_FAILED` when a publish exceeds the limit.
+To keep a recent window alongside a full feed, bind two durable classic queues to one
+fanout exchange. Give the recent queue `x-max-length: 512` and the default
+`drop-head` policy. Its next delivery starts at the oldest of the last 512 ready
+messages. The other queue retains the complete backlog. For a byte limit, use
+`x-max-length-bytes` to count just the message bodies. Publisher confirms cover the
+routed publication, and each queue tracks its own consumer acknowledgements.
+
 Configured virtual hosts have separate exchanges, queues, bindings, messages, and journals.
 `server.broker` refers to `/`, and `server.getBroker(virtualHost)` returns the state for
 another configured virtual host.
