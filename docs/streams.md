@@ -1,5 +1,9 @@
 # Stream queues
 
+[Project overview](../README.md) · [Quick start](../README.md#quick-start) · [Features](../FEATURES.md) · [Guide](usage.md)
+
+[Stream protocol listener](#stream-protocol-listener) · [Declare a stream](#declare-a-stream) · [Consume from an offset](#consume-from-an-offset) · [Filter stream messages](#filter-stream-messages) · [Publish messages](#publish-messages)
+
 RabbitMQ stream queues are durable append-only logs. Each message receives a stable
 offset, and every consumer keeps an independent position so applications can replay
 messages after earlier consumers have acknowledged them.

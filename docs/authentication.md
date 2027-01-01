@@ -1,5 +1,7 @@
 # Authentication providers
 
+[Project overview](../README.md) · [Quick start](../README.md#quick-start) · [Features](../FEATURES.md) · [Guide](usage.md)
+
 The built-in `users` option authenticates users against a static username and secret
 map. An `authenticationProvider` can supply authentication from an external identity
 system and associate each session with virtual-host resource permissions, topic

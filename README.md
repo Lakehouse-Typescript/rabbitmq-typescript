@@ -2,11 +2,11 @@
 
 Run a RabbitMQ-compatible broker inside Node.js. Your AMQP 0-9-1 clients can publish and consume messages as usual, and you can manage queues over HTTP or start a separate broker for each test.
 
-Node.js 22.15+ · [`rabbitmq-typescript` on npm](https://www.npmjs.com/package/rabbitmq-typescript) · [Quick start](#quick-start) · [Install from source](#install-from-source) · [Next step](#compare-delivery-after-a-restart) · [Features](https://github.com/Lakehouse-Typescript/rabbitmq-typescript/blob/main/FEATURES.md) · [Protocol and development notes](docs/usage.md) · [Ecosystem](https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs) · [Apache 2.0](LICENSE)
+Node.js 22.15+ · [`rabbitmq-typescript` on npm](https://www.npmjs.com/package/rabbitmq-typescript) · [Quick start](#quick-start) · [Install from source](#install-from-source) · [Compare delivery after a restart](#compare-delivery-after-a-restart) · [Features](https://github.com/Lakehouse-Typescript/rabbitmq-typescript/blob/main/FEATURES.md) · [Protocol and development notes](docs/usage.md) · [Ecosystem](https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs) · [Apache 2.0](LICENSE)
 
 ## Quick start
 
-Install the broker in a new directory.
+Start a local AMQP broker, then publish and consume a message from a second terminal. Install the broker in a new directory.
 
 ```sh
 npm install rabbitmq-typescript
@@ -50,7 +50,7 @@ Keep the same broker directory between runs and check when the consumer acknowle
 
 ## Install from source
 
-From the repository root, install this checkout in a temporary project. The last command imports `createRabbitMqServer` from the archive and prints its name.
+Run these commands from the repository root to test the package in a temporary project. The final command prints `createRabbitMqServer`, confirming that the installed package exports it.
 
 ```sh
 npm install

@@ -1,5 +1,7 @@
 # Guides
 
+[Project overview](../README.md) · [Quick start](../README.md#quick-start) · [Features](../FEATURES.md) · [Guide](usage.md)
+
 Start a broker, configure its authentication and TLS listeners, or explore the AMQP wire
 format.
 

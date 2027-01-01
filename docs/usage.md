@@ -1,6 +1,6 @@
 # RabbitMQ TypeScript — Protocol and development notes
 
-[Project and setup](../README.md)
+[Project overview](../README.md) · [Quick start](../README.md#quick-start) · [Features](../FEATURES.md)
 
 ## Apply the AMQP 0-9-1 frame limit
 

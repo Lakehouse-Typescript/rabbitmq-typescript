@@ -1,5 +1,7 @@
 # Management HTTP API
 
+[Project overview](../README.md) · [Quick start](../README.md#quick-start) · [Features](../FEATURES.md) · [Guide](usage.md)
+
 The Management HTTP API provides authenticated broker inspection, topology reads, and
 readiness checks. Enable an HTTP listener with the `management` server option. The
 listener defaults to port `15672` and uses the configured server host.

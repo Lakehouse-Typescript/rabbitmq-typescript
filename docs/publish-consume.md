@@ -1,5 +1,7 @@
 # Publish and consume
 
+[Project overview](../README.md) · [Quick start](../README.md#quick-start) · [Features](../FEATURES.md) · [Guide](usage.md)
+
 Start the [local broker](../README.md#quick-start), then use a second terminal
 in the same project to install the AMQP client.
 

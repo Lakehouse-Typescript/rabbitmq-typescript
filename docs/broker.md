@@ -1,5 +1,7 @@
 # Broker core
 
+[Project overview](../README.md) · [Quick start](../README.md#quick-start) · [Features](../FEATURES.md) · [Guide](usage.md)
+
 On this page
 
 - [Topic permissions](#topic-permissions)
