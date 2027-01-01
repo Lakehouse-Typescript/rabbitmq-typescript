@@ -2,7 +2,7 @@
 
 Run a RabbitMQ-compatible broker inside Node.js. Your AMQP 0-9-1 clients can publish and consume messages as usual, and you can manage queues over HTTP or start a separate broker for each test.
 
-Node.js 22.15+ · [`rabbitmq-typescript` on npm](https://www.npmjs.com/package/rabbitmq-typescript) · [Quick start](#quick-start) · [Next step](#compare-delivery-after-a-restart) · [Features](https://github.com/Lakehouse-Typescript/rabbitmq-typescript/blob/main/FEATURES.md) · [Protocol and development notes](docs/usage.md) · [Ecosystem](https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs) · [Apache 2.0](LICENSE)
+Node.js 22.15+ · [`rabbitmq-typescript` on npm](https://www.npmjs.com/package/rabbitmq-typescript) · [Quick start](#quick-start) · [Install from source](#install-from-source) · [Next step](#compare-delivery-after-a-restart) · [Features](https://github.com/Lakehouse-Typescript/rabbitmq-typescript/blob/main/FEATURES.md) · [Protocol and development notes](docs/usage.md) · [Ecosystem](https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs) · [Apache 2.0](LICENSE)
 
 ## Quick start
 
@@ -47,6 +47,18 @@ Give each test a temporary data directory. Set `port: 0` so the operating system
 ## Compare delivery after a restart
 
 Keep the same broker directory between runs and check when the consumer acknowledges each message. The [NATS example](https://github.com/Lakehouse-Typescript/nats-typescript) follows a durable consumer through a restart using stream sequence numbers.
+
+## Install from source
+
+From the repository root, install this checkout in a temporary project. The last command imports `createRabbitMqServer` from the archive and prints its name.
+
+```sh
+npm install
+app=$(mktemp -d)
+npm pack --silent --pack-destination "$app"
+npm --prefix "$app" install "$app"/*.tgz
+(cd "$app" && node --input-type=module -e "import { createRabbitMqServer } from 'rabbitmq-typescript'; console.log(createRabbitMqServer.name)")
+```
 
 ## Guides
 
