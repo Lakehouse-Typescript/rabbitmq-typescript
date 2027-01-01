@@ -181,7 +181,7 @@ filter with descriptor `rabbitmq:stream-offset-spec` to choose `first`, `last`, 
 numeric offset, a timestamp, or an age interval. The `rabbitmq:stream-filter` descriptor
 accepts one string or a list of strings. Matching entries are selected when any listed
 value matches. Set the boolean `rabbitmq:stream-match-unfiltered` filter to `true` to
-include entries that have no filter value.
+include entries that omit the filter value.
 
 Use `amqp:properties-filter` and `amqp:application-properties-filter` source filters to
 match message properties and application properties. Each filter can specify up to 16

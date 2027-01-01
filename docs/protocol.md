@@ -16,7 +16,7 @@ The first protocol module provides:
 The machine-readable AMQP specification is included in the spec directory.
 
 Connection tuning follows RabbitMQ 4.4.2. The server's `frameMax` defaults to 131,072
-bytes and accepts `0` for no fixed post-tune maximum. Clients negotiate a minimum frame
+bytes and accepts `0` for an unlimited post-tune maximum. Clients negotiate a minimum frame
 size of 8,192 bytes. `initialFrameMax` controls inbound frames before tuning and defaults
 to 8,192 bytes.
 

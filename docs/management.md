@@ -189,7 +189,7 @@ support unauthenticated OPTIONS requests.
 
 `GET /api/health/checks/virtual-hosts` reports the availability of virtual hosts visible
 to the authenticated user. It returns HTTP 503 with the affected virtual-host names when
-one or more visible virtual hosts have no active broker.
+a visible virtual host needs an active broker.
 
 ## Certificate-expiration health check
 

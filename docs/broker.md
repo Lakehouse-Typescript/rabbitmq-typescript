@@ -79,7 +79,7 @@ Channel flow follows RabbitMQ 4.4.2 method responses, acknowledging `active=true
 `NOT_IMPLEMENTED` for `active=false`. Channel transactions batch message publishes and
 acknowledgements or rejections until commit,
 and rollback clears the staged work. `tx.commit-ok` is sent once the messages are stored,
-and the commit fails with `PRECONDITION_FAILED` when a full queue rejects one of them. Each
+and the commit returns `PRECONDITION_FAILED` when a full queue rejects one of them. Each
 transaction can contain up to 10,000 uncommitted publishes. Published `user-id` properties are validated against the
 authenticated username. When `permissions` is provided, entries are keyed by username
 and virtual host, with RabbitMQ-style `configure`, `write`, and `read`
@@ -158,8 +158,8 @@ availability zones. Set `quorumMemberPlacementTag` to the tag key used for new q
 queues. The `x-member-placement-tag` queue argument selects a key for one queue. Members
 are distributed across tag groups, and nodes without the selected key form their own
 group. A matching `member-placement-tag` policy selects the key for queues in its scope,
-with operator policy precedence over user policy. When no cluster member has the selected
-key, the standard member placement applies.
+with operator policy precedence over user policy. Standard member placement is the
+fallback when the selected key is absent across the cluster.
 
 ## Quorum delayed retry
 
@@ -199,7 +199,7 @@ The `x-modulus-hash` exchange selects one bound queue or exchange for each messa
 It hashes the ordered routing-key list with RabbitMQ's Erlang `phash2` function in the
 `2^27` range, then indexes the sorted destination list. Exchange destinations sort
 before queues, and names follow binary ordering. Candidate selection is independent of binding key text. Each distinct binding adds a candidate slot, so repeated bindings to
-one destination provide weighted routing. When no destinations are bound, the
+one destination provide weighted routing. With an empty binding list, the
 alternate exchange handles the message.
 
 ## Consistent hash exchange
@@ -217,8 +217,8 @@ destination again with a new weight.
 
 Set the exchange argument `hash-header` to hash a message field-table value. Set
 `hash-property` to `correlation_id`, `message_id`, or `timestamp` to hash that basic
-property. These options select one hash source for the exchange. When no destinations are
-bound, the configured alternate exchange handles the message. Durable bindings rebuild
+property. These options select one hash source for the exchange. With an empty binding list,
+the configured alternate exchange handles the message. Durable bindings rebuild
 the ring when the broker starts.
 
 ## Routing keys and headers
@@ -304,7 +304,7 @@ Quorum queues support `x-dead-letter-strategy: at-least-once` when they also set
 `at-most-once`. With at-least-once enabled, dead-lettered messages stay in the source
 queue until every routed target queue accepts the transfer. Pending messages remain
 included in the source queue's configured `x-max-length` and `x-max-length-bytes` limits,
-and the broker retries transfers when a target is unavailable or declines a message.
+and the broker retries transfers when a target is offline or declines a message.
 
 Use idempotent dead-letter consumers for at-least-once delivery. A retry can deliver a
 message twice if the target accepts it before the source records the confirmation. See

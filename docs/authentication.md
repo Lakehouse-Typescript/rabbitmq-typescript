@@ -6,7 +6,7 @@ system and associate each session with virtual-host resource permissions, topic
 permissions, tags, provider state, or an expiry time. Server-level permissions remain in
 effect alongside permissions returned by the provider. Password authentication accepts
 the PLAIN and AMQPLAIN mechanisms. The ANONYMOUS mechanism is offered by default and
-uses the `guest` username and secret. Guest login is restricted to loopback connections
+uses the `guest` username and secret. Guest login works over loopback connections only
 unless `allowGuestRemote` is enabled. Set `anonymousLogin` to a `{ username, secret }`
 pair to select another identity, or set it to `false` to offer password mechanisms only.
 
@@ -71,7 +71,7 @@ const server = createRabbitMqServer({
 `expiresAt` is an absolute Unix timestamp in milliseconds. A session closes with AMQP
 reply code 320 when its credential expires. A successful `connection.update-secret`
 refresh replaces the session's provider state, permissions, tags, and expiry. Existing
-consumers are checked again, and consumers whose queues are no longer readable are
-cancelled. A provider that returns a non-expiring user can accept secret updates by
+consumers are checked again, and the broker cancels consumers that have lost read access
+to their queues. A provider that returns a non-expiring user can accept secret updates by
 implementing `updateSecret`. Built-in static users without expiry keep the protocol
 method compatible as a no-op.
