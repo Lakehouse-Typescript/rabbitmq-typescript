@@ -50,27 +50,33 @@
     },
     "./broker": {
       "types": "./dist/broker-api.d.ts",
-      "import": "./dist/broker-api.js"
+      "import": "./dist/broker-api.js",
+      "module-sync": "./dist/broker-api.js"
     },
     ".": {
       "types": "./dist/index.d.ts",
-      "import": "./dist/index.js"
+      "import": "./dist/index.js",
+      "module-sync": "./dist/index.js"
     },
     "./protocol/amqp091": {
       "types": "./dist/protocol/amqp091/index.d.ts",
-      "import": "./dist/protocol/amqp091/index.js"
+      "import": "./dist/protocol/amqp091/index.js",
+      "module-sync": "./dist/protocol/amqp091/index.js"
     },
     "./protocol/amqp10": {
       "types": "./dist/protocol/amqp10/index.d.ts",
-      "import": "./dist/protocol/amqp10/index.js"
+      "import": "./dist/protocol/amqp10/index.js",
+      "module-sync": "./dist/protocol/amqp10/index.js"
     },
     "./protocol/mqtt": {
       "types": "./dist/protocol/mqtt/index.d.ts",
-      "import": "./dist/protocol/mqtt/index.js"
+      "import": "./dist/protocol/mqtt/index.js",
+      "module-sync": "./dist/protocol/mqtt/index.js"
     },
     "./protocol/stream": {
       "types": "./dist/protocol/stream/index.d.ts",
-      "import": "./dist/protocol/stream/index.js"
+      "import": "./dist/protocol/stream/index.js",
+      "module-sync": "./dist/protocol/stream/index.js"
     },
     "./package.json": "./package.json"
   },
