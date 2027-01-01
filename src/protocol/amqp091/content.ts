@@ -85,7 +85,7 @@ export function encodeContentHeader(header: AmqpContentHeader): Buffer {
   fixed.writeUInt16BE(header.weight, 2);
   fixed.writeBigUInt64BE(bodySize, 4);
   fixed.writeUInt16BE(propertyFlags, 12);
-  return Buffer.concat([fixed, ...values]);
+  return values.length === 0 ? fixed : Buffer.concat([fixed, ...values]);
 }
 
 export function decodeContentHeader(input: Uint8Array): AmqpContentHeader {
@@ -107,9 +107,13 @@ export function decodeContentHeader(input: Uint8Array): AmqpContentHeader {
     throw new RangeError("AMQP basic content header property continuations are unsupported");
   }
 
+  if ((propertyFlags & 0x0002) !== 0) {
+    throw new RangeError("Unknown AMQP basic content property flag");
+  }
+
   const cursor = { offset: 14 };
   const properties: Partial<Record<BasicPropertyName, BasicPropertyValue>> = {};
-  for (let index = 0; index < BASIC_PROPERTY_ORDER.length; index += 1) {
+  for (let index = 0; index < BASIC_PROPERTY_ORDER.length && propertyFlags !== 0; index += 1) {
     const name = BASIC_PROPERTY_ORDER[index]!;
     if ((propertyFlags & (1 << (15 - index))) !== 0) {
       properties[name] = decodeBasicProperty(name, buffer, cursor);
@@ -207,13 +211,13 @@ function encodeShortString(value: BasicPropertyValue, name: string): Buffer {
   if (typeof value !== "string") {
     throw new TypeError("AMQP basic property " + name + " must be a string");
   }
-  const bytes = Buffer.from(value, "utf8");
-  if (bytes.byteLength > 0xff) {
+  const length = Buffer.byteLength(value, "utf8");
+  if (length > 0xff) {
     throw new RangeError("AMQP short string " + name + " exceeds 255 bytes");
   }
-  const result = Buffer.allocUnsafe(bytes.byteLength + 1);
-  result.writeUInt8(bytes.byteLength);
-  bytes.copy(result, 1);
+  const result = Buffer.allocUnsafe(length + 1);
+  result.writeUInt8(length);
+  result.write(value, 1, length, "utf8");
   return result;
 }
 
