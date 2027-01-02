@@ -1,4 +1,4 @@
-# RabbitMQ TypeScript
+# RabbitMQ TypeScript - Run an AMQP 0-9-1 message broker in Node.js
 
 Run a RabbitMQ-compatible broker inside Node.js. Your AMQP 0-9-1 clients can publish and consume messages as usual, and you can manage queues over HTTP or start a separate broker for each test.
 
