@@ -552,6 +552,21 @@ test("MQTT resubscription moves a filter to its new QoS queue", async () => {
   });
 });
 
+test("MQTT retained replay does not upgrade a QoS 0 publication", async () => {
+  await withServer(async ({ host, mqttPort }) => {
+    const { client } = await connectMqtt(host, mqttPort, { clientId: "retained-qos-zero" });
+    const retained = publicationPacket("room/temp", Buffer.from("20"), 0, undefined, true);
+    client.send(MqttControlPacketType.Publish, retained.flags, retained.body);
+    client.send(MqttControlPacketType.Subscribe, 2, subscriptionPacket(1, "room/+", 1));
+    await client.waitForPacket(MqttControlPacketType.Suback);
+    const replay = decodeMqttPublish(await client.waitForPacket(MqttControlPacketType.Publish), 4);
+    await client.closeGracefully();
+    assert.equal(replay.retain, true);
+    assert.equal(replay.qos, 0);
+    assert.equal(replay.packetIdentifier, undefined);
+  });
+});
+
 test("MQTT retained messages replay and persistent subscriptions resume", async () => {
   await withServer(async ({ host, mqttPort, amqpPort, server }) => {
     const publisher = await connectMqtt(host, mqttPort, { clientId: "retained-publisher" });

@@ -743,7 +743,7 @@ export class RabbitMqMqttConnection {
       await this.sendPublication(
         retained.topic,
         { ...retained.message, redelivered: false },
-        selectedQos,
+        Math.min(retained.qos, selectedQos),
         retain,
         identifiers,
       );
@@ -782,23 +782,25 @@ export class RabbitMqMqttConnection {
       ?? routingKeyToMqttTopic(message.routingKey);
     const originClientId = readStringHeader(message.properties.headers ?? [], "x-mqtt-origin-client-id");
     const queueQos = qosFromSubscriptionQueueName(queueName);
-    const matching = [...this.subscriptions.values()].filter((subscription) => (
-      subscription.qos === queueQos
-      && matchesMqttTopicFilter(subscription.topicFilter, topic)
-      && !(subscription.noLocal && originClientId !== undefined && originClientId === this.clientId)
-    ));
-    if (matching.length === 0) {
+    const identifiers: number[] = [];
+    let matched = false;
+    let retainAsPublished = false;
+    for (const subscription of this.subscriptions.values()) {
+      if (subscription.qos !== queueQos) continue;
+      if (subscription.noLocal && originClientId !== undefined && originClientId === this.clientId) continue;
+      if (!matchesMqttTopicFilter(subscription.topicFilter, topic)) continue;
+      matched = true;
+      retainAsPublished ||= subscription.retainAsPublished;
+      if (subscription.subscriptionIdentifier !== undefined) identifiers.push(subscription.subscriptionIdentifier);
+    }
+    if (!matched) {
       if (!consumer.noAck) await this.options.broker.acknowledge([{ queueName, message, consumer }]);
       return;
     }
     const qos = Math.min(
       readNumberHeader(message.properties.headers ?? [], "x-mqtt-publish-qos") ?? 1,
-      Math.max(...matching.map((subscription) => subscription.qos)),
+      queueQos,
     );
-    const identifiers = matching.flatMap((subscription) => subscription.subscriptionIdentifier === undefined
-      ? []
-      : [subscription.subscriptionIdentifier]);
-    const retainAsPublished = matching.some((subscription) => subscription.retainAsPublished);
     const retainedFlag = retainAsPublished
       && (readBooleanHeader(message.properties.headers ?? [], "x-mqtt-retain-published") ?? false);
     await this.sendPublication(topic, message, qos, retainedFlag, identifiers, { queueName, message, consumer });
