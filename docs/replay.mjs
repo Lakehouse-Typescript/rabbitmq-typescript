@@ -58,7 +58,7 @@ export function applyDelivery(db, message) {
 }
 
 export async function reconcile(db, url, queue = 'restock-replay-demo') {
-  const connection = await amqp.connect(url);
+  const connection = await amqp.connect(url, { noDelay: true });
   connection.on('error', error => console.error(error.message));
   try {
     const channel = await connection.createConfirmChannel();
