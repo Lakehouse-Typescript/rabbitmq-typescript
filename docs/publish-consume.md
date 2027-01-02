@@ -47,6 +47,8 @@ for named queues, routing, and durable messages.
 
 ## Replay uncertain publications
 
+The replay client uses `amqp.connect(url, { noDelay: true })`. It acknowledges each delivery before requesting the next one with `channel.get()`. Disabling Nagle’s algorithm on the client lets the next request leave immediately even when the previous acknowledgment is still in flight.
+
 Copy [replay.mjs](replay.mjs) next to your installed `amqplib` package and
 start the local broker. Use a dedicated demo queue and directory. The script
 keeps a SQLite ledger in `restock-demo.sqlite` across runs.
