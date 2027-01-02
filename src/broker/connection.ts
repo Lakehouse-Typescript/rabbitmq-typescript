@@ -31,10 +31,11 @@ import {
 } from "./amqp10-message.js";
 import { handleRabbitMqAmqp10ManagementRequest } from "./amqp10-management.js";
 import {
-  createContentFrames,
+  DEFAULT_MAX_FRAME_SIZE,
   decodeContentHeader,
   decodeFieldTable,
   decodeMethod,
+  encodeContentHeader,
   encodeFrame,
   encodeMethod,
   isAmqp091ProtocolHeader,
@@ -3876,13 +3877,12 @@ export class AmqpConnection {
       { deferPersistence: true },
     );
     if (pending.mandatory && result.destinations.length === 0) {
-      await this.sendMethod(channel.id, "basic.return", {
+      await this.sendContent(channel.id, message, "basic.return", {
         "reply-code": 312,
         "reply-text": "NO_ROUTE",
         exchange: pending.exchange,
         "routing-key": pending.routingKey,
       });
-      await this.sendContent(channel.id, message);
     }
     if (sendPublisherConfirm && channel.confirmMode) {
       await this.publishReplies.send(result.persisted, async (failure, stored) => {
@@ -4096,14 +4096,13 @@ export class AmqpConnection {
           this.scheduleConsumerTimeout(consumer);
         }
         try {
-          await this.sendMethod(channel.id, "basic.deliver", {
+          await this.sendContent(channel.id, message, "basic.deliver", {
             "consumer-tag": tag,
             "delivery-tag": deliveryTag,
             redelivered: message.redelivered,
             exchange: message.exchange,
             "routing-key": message.routingKey,
           });
-          await this.sendContent(channel.id, message);
         } catch {
           this.socket.destroy();
         }
@@ -4226,14 +4225,13 @@ export class AmqpConnection {
         this.scheduleDeliveryTimeout(channel, deliveryTag);
       }
     }
-    await this.sendMethod(channel.id, "basic.get-ok", {
+    await this.sendContent(channel.id, result.message, "basic.get-ok", {
       "delivery-tag": deliveryTag,
       redelivered: result.message.redelivered,
       exchange: result.message.exchange,
       "routing-key": result.message.routingKey,
       "message-count": result.messageCount,
     });
-    await this.sendContent(channel.id, result.message);
     await this.broker.dispatchQueue(queueName);
   }
 
@@ -4816,7 +4814,12 @@ export class AmqpConnection {
     return new Set(grouped.keys());
   }
 
-  private async sendContent(channel: number, message: BrokerMessage): Promise<void> {
+  private async sendContent(
+    channel: number,
+    message: BrokerMessage,
+    name: "basic.return" | "basic.deliver" | "basic.get-ok",
+    args: Readonly<Record<string, AmqpMethodArgumentValue>>,
+  ): Promise<void> {
     const headers = message.properties.headers;
     const bccIndex = headers?.findIndex(([key]) => key === "BCC") ?? -1;
     const outboundMessage = bccIndex === -1 || headers === undefined
@@ -4832,14 +4835,33 @@ export class AmqpConnection {
             : { ...properties, headers: visibleHeaders },
         };
       })();
-    const frames = createContentFrames(
+    const options = { maxFrameSize: this.negotiatedFrameMax };
+    const method = encodeFrame({ type: FrameType.Method, channel, payload: encodeMethod(name, args) }, options);
+    const { body, properties } = outboundMessage;
+    const header = encodeFrame({
+      type: FrameType.Header,
       channel,
-      outboundMessage.body,
-      outboundMessage.properties,
-      { maxFrameSize: this.negotiatedFrameMax },
-    );
-    for (const frame of frames) {
-      await this.sendFrame(frame);
+      payload: encodeContentHeader({ classId: 60, weight: 0, bodySize: BigInt(body.length), properties }),
+    }, options);
+    // Keep small deliveries in one socket write. Frame limits apply to each frame separately.
+    const maxPayload = (this.negotiatedFrameMax || DEFAULT_MAX_FRAME_SIZE) - 8;
+    const smallHeader = header.length <= 4096;
+    if (smallHeader && body.length <= Math.min(maxPayload, 4096)) {
+      const frames = [method, header];
+      if (body.length > 0) frames.push(encodeFrame({ type: FrameType.Body, channel, payload: body }, options));
+      await this.sendEncoded(Buffer.concat(frames));
+      return;
+    }
+
+    // Encode only the next body fragment after the previous write completes.
+    if (smallHeader) {
+      await this.sendEncoded(Buffer.concat([method, header]));
+    } else {
+      await this.sendEncoded(method);
+      await this.sendEncoded(header);
+    }
+    for (let offset = 0; offset < body.length; offset += maxPayload) {
+      await this.sendFrame({ type: FrameType.Body, channel, payload: body.subarray(offset, offset + maxPayload) });
     }
   }
 
@@ -4856,7 +4878,10 @@ export class AmqpConnection {
   }
 
   private sendFrame(frame: AmqpFrame): Promise<void> {
-    const encoded = encodeFrame(frame, { maxFrameSize: this.negotiatedFrameMax });
+    return this.sendEncoded(encodeFrame(frame, { maxFrameSize: this.negotiatedFrameMax }));
+  }
+
+  private sendEncoded(encoded: Buffer): Promise<void> {
     this.lastSentAt = Date.now();
     const write = this.writeTail.then(() => writeSocket(this.socket, encoded));
     this.writeTail = write.catch(() => undefined);
